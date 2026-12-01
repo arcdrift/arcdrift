@@ -470,6 +470,10 @@ const ArcCanvasInner: React.FC = () => {
                 setSearchQuery('');
                 setZoomLevel('L3_COMPONENT');
               }}
+              onRefresh={() => {
+                sendIdeMessage({ type: 'REQUEST_INITIAL_GRAPH' });
+                setStatusToast('Refreshing architecture graph...');
+              }}
             />
           )}
         </div>

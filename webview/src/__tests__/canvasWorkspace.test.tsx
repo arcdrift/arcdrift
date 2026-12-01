@@ -287,6 +287,13 @@ describe('canvas UI components', () => {
     expect(emptyHtml).toContain('No Diff or Boundary Violations in Current View');
     expect(emptyHtml).toContain('Show All 3 Nodes');
 
+    const zeroNodesHtml = renderToStaticMarkup(
+      <CanvasEmptyOverlay onlyDiffAndBlast={false} totalNodes={0} onResetFilters={vi.fn()} onRefresh={vi.fn()} />
+    );
+    expect(zeroNodesHtml).toContain('No Architecture Nodes Found');
+    expect(zeroNodesHtml).toContain('Refresh Graph');
+    expect(zeroNodesHtml).not.toContain('Show All 0 Nodes');
+
     const runningPanelHtml = renderToStaticMarkup(
       <AgentWorkspacePanel
         panelWide={true}

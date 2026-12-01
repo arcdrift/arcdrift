@@ -5,12 +5,14 @@ export interface CanvasEmptyOverlayProps {
   onlyDiffAndBlast: boolean;
   totalNodes: number;
   onResetFilters: () => void;
+  onRefresh?: () => void;
 }
 
 export const CanvasEmptyOverlay: React.FC<CanvasEmptyOverlayProps> = ({
   onlyDiffAndBlast,
   totalNodes,
-  onResetFilters
+  onResetFilters,
+  onRefresh
 }) => (
   <div
     style={{
@@ -35,18 +37,28 @@ export const CanvasEmptyOverlay: React.FC<CanvasEmptyOverlayProps> = ({
       }}
     >
       <div style={{ fontSize: 15, fontWeight: 600, marginBottom: 8 }}>
-        {onlyDiffAndBlast
-          ? 'No Diff or Boundary Violations in Current View'
-          : 'No Nodes Match Current Filter'}
+        {totalNodes === 0
+          ? 'No Architecture Nodes Found'
+          : onlyDiffAndBlast
+            ? 'No Diff or Boundary Violations in Current View'
+            : 'No Nodes Match Current Filter'}
       </div>
       <div style={{ fontSize: 12, color: '#a1a1aa', marginBottom: 14 }}>
-        {onlyDiffAndBlast
-          ? `All ${pluralize(totalNodes, 'component')} ${totalNodes === 1 ? 'is' : 'are'} currently clean (UNCHANGED).`
-          : 'Adjust C4 semantic zoom level or clear the search filter.'}
+        {totalNodes === 0
+          ? 'Open a repository with Kotlin, Java, TypeScript, or Python sources, or rescan.'
+          : onlyDiffAndBlast
+            ? `All ${pluralize(totalNodes, 'component')} ${totalNodes === 1 ? 'is' : 'are'} currently clean (UNCHANGED).`
+            : 'Adjust C4 semantic zoom level or clear the search filter.'}
       </div>
-      <button type="button" onClick={onResetFilters} className="arc-btn arc-btn-primary">
-        Show All {pluralize(totalNodes, 'Node')}
-      </button>
+      {totalNodes > 0 ? (
+        <button type="button" onClick={onResetFilters} className="arc-btn arc-btn-primary">
+          Show All {pluralize(totalNodes, 'Node')}
+        </button>
+      ) : onRefresh ? (
+        <button type="button" onClick={onRefresh} className="arc-btn arc-btn-primary">
+          Refresh Graph
+        </button>
+      ) : null}
     </div>
   </div>
 );
