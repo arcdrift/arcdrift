@@ -675,6 +675,9 @@ class IntellijPsiExtractorAndRefactoringTest : BasePlatformTestCase() {
 
             val action = dev.arcdrift.intellij.actions.IlluminateArchitectureAction()
             assertNotNull(action.actionUpdateThread)
+            val registeredAction = com.intellij.openapi.actionSystem.ActionManager.getInstance()
+                .getAction("dev.arcdrift.guardrails.actions.IlluminateArchitectureAction")
+            assertNotNull("IlluminateArchitectureAction must have an icon", registeredAction?.templatePresentation?.icon)
             val actionEvent = com.intellij.openapi.actionSystem.AnActionEvent.createFromDataContext(
                 "test",
                 null,
