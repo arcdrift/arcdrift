@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
+  capGraphForCanvas,
   computeCanvasMetrics,
   DEMO_FALLBACK_GRAPH,
   diffStatusBadgeColor,
   filterGraphByZoomAndDiff,
   pluralize,
+  selectInitialZoomLevel,
   sendIdeMessage
 } from '../bridge/ideBridge';
 import { computeElkLayout } from '../layout/elkLayout';
@@ -358,5 +360,58 @@ describe('ArcDrift Webview Canvas Model & Layout', () => {
     expect(getFileTypeVisual('OrderService.java').category).toBe('java');
     expect(getFileTypeVisual('consumer.py').category).toBe('python');
     expect(getFileTypeVisual('architecture.arc.mmd').category).toBe('mermaid');
+  });
+
+  it('auto-selects C4 L2/L1 for large graphs and caps rendered nodes/edges prioritizing violations', () => {
+    expect(selectInitialZoomLevel(DEMO_FALLBACK_GRAPH)).toBe('L3_COMPONENT');
+
+    const containerNodes = Array.from({ length: 12 }, (_, idx) => ({
+      id: `com.acme.mod${idx}`,
+      label: `mod${idx}`,
+      c4Level: 'L2_CONTAINER' as const,
+      kind: 'PACKAGE' as const,
+      stereotypes: [],
+      members: [],
+      contracts: [],
+      diffStatus: 'UNCHANGED' as const
+    }));
+    const componentNodes = Array.from({ length: 500 }, (_, idx) => ({
+      id: `com.acme.mod${idx % 12}.Comp${idx}`,
+      label: `Comp${idx}`,
+      c4Level: 'L3_COMPONENT' as const,
+      kind: 'CLASS' as const,
+      parentId: `com.acme.mod${idx % 12}`,
+      stereotypes: [],
+      members: [],
+      contracts: [],
+      diffStatus: idx === 499 ? ('VIOLATION' as const) : ('UNCHANGED' as const)
+    }));
+    const edges = Array.from({ length: 800 }, (_, idx) => ({
+      id: `e-${idx}`,
+      sourceId: componentNodes[idx % 500].id,
+      targetId: componentNodes[(idx + 1) % 500].id,
+      kind: 'DEPENDS_ON' as const,
+      weight: 1,
+      inCycle: idx < 400,
+      diffStatus: idx === 799 ? ('VIOLATION' as const) : ('UNCHANGED' as const)
+    }));
+
+    const largeGraph = {
+      ...DEMO_FALLBACK_GRAPH,
+      nodes: [...containerNodes, ...componentNodes],
+      edges
+    };
+
+    expect(selectInitialZoomLevel(largeGraph)).toBe('L2_CONTAINER');
+
+    const bounded = capGraphForCanvas(largeGraph, 50, 80);
+    expect(bounded.graph.nodes).toHaveLength(50);
+    expect(bounded.graph.edges.length).toBeLessThanOrEqual(80);
+    expect(bounded.truncatedNodes).toBe(512 - 50);
+    expect(bounded.graph.nodes.some((n) => n.id === 'com.acme.mod7.Comp499')).toBe(true);
+
+    const noCap = capGraphForCanvas(DEMO_FALLBACK_GRAPH);
+    expect(noCap.truncatedNodes).toBe(0);
+    expect(noCap.truncatedEdges).toBe(0);
   });
 });

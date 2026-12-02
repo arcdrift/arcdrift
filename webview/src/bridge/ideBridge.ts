@@ -254,6 +254,89 @@ export function filterGraphByZoomAndDiff(
   };
 }
 
+export const DEFAULT_MAX_CANVAS_NODES = 250;
+export const DEFAULT_MAX_CANVAS_EDGES = 600;
+
+/**
+ * Picks an initial C4 zoom level that keeps large monorepos responsive without freezing layout/DOM.
+ */
+export function selectInitialZoomLevel(graph: ArcGraph): C4Level {
+  const l3Count = filterGraphByZoomAndDiff(graph, 'L3_COMPONENT', false).nodes.length;
+  if (l3Count <= 150) return 'L3_COMPONENT';
+  const l2Count = filterGraphByZoomAndDiff(graph, 'L2_CONTAINER', false).nodes.length;
+  if (l2Count <= 250) return 'L2_CONTAINER';
+  return 'L1_SYSTEM';
+}
+
+export interface BoundedCanvasGraph {
+  graph: ArcGraph;
+  truncatedNodes: number;
+  truncatedEdges: number;
+}
+
+/**
+ * Caps the rendered node and edge counts so Dagre layout and React Flow DOM rendering stay
+ * responsive on multi-thousand-node repositories, prioritizing violations, diffs, and contracts.
+ */
+export function capGraphForCanvas(
+  graph: ArcGraph,
+  maxNodes: number = DEFAULT_MAX_CANVAS_NODES,
+  maxEdges: number = DEFAULT_MAX_CANVAS_EDGES
+): BoundedCanvasGraph {
+  if (graph.nodes.length <= maxNodes && graph.edges.length <= maxEdges) {
+    return { graph, truncatedNodes: 0, truncatedEdges: 0 };
+  }
+
+  let keptNodes = graph.nodes;
+  if (graph.nodes.length > maxNodes) {
+    const connectedIds = new Set<string>();
+    const cycleNodeIds = new Set<string>();
+    for (const e of graph.edges) {
+      connectedIds.add(e.sourceId);
+      connectedIds.add(e.targetId);
+      if (e.inCycle || e.diffStatus === 'VIOLATION') {
+        cycleNodeIds.add(e.sourceId);
+        cycleNodeIds.add(e.targetId);
+      }
+    }
+    const scoreNode = (n: ArcGraph['nodes'][number]): number => {
+      let score = 0;
+      if (n.diffStatus === 'VIOLATION' || (n.violations?.length ?? 0) > 0) score += 1000;
+      if (n.diffStatus !== 'UNCHANGED' || n.kind === 'GHOST_SPEC') score += 400;
+      if ((n.contracts?.length ?? 0) > 0) score += 200;
+      if (cycleNodeIds.has(n.id)) score += 100;
+      if (connectedIds.has(n.id)) score += 50;
+      return score;
+    };
+    keptNodes = [...graph.nodes].sort((a, b) => scoreNode(b) - scoreNode(a)).slice(0, maxNodes);
+  }
+
+  const keptIds = new Set(keptNodes.map((n) => n.id));
+  const candidateEdges = graph.edges.filter((e) => keptIds.has(e.sourceId) && keptIds.has(e.targetId));
+  let keptEdges = candidateEdges;
+  if (candidateEdges.length > maxEdges) {
+    const scoreEdge = (e: ArcGraph['edges'][number]): number => {
+      let score = 0;
+      if (e.diffStatus === 'VIOLATION' || (e.violations?.length ?? 0) > 0) score += 1000;
+      if (e.kind === 'CONTRACT') score += 300;
+      if (e.inCycle) score += 150;
+      if (e.diffStatus !== 'UNCHANGED') score += 50;
+      return score;
+    };
+    keptEdges = [...candidateEdges].sort((a, b) => scoreEdge(b) - scoreEdge(a)).slice(0, maxEdges);
+  }
+
+  return {
+    graph: {
+      ...graph,
+      nodes: keptNodes,
+      edges: keptEdges
+    },
+    truncatedNodes: Math.max(0, graph.nodes.length - keptNodes.length),
+    truncatedEdges: Math.max(0, graph.edges.length - keptEdges.length)
+  };
+}
+
 export interface CanvasHealthMetrics {
   totalNodes: number;
   addedCount: number;

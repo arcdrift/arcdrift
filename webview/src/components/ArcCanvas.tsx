@@ -22,10 +22,12 @@ import {
   IncomingIdeMessage
 } from '../types/bridge';
 import {
+  capGraphForCanvas,
   computeCanvasMetrics,
   DEMO_FALLBACK_GRAPH,
   filterGraphByZoomAndDiff,
   pluralize,
+  selectInitialZoomLevel,
   sendIdeMessage
 } from '../bridge/ideBridge';
 import { computeElkLayout } from '../layout/elkLayout';
@@ -65,6 +67,7 @@ const ArcCanvasInner: React.FC = () => {
   const { fitView } = useReactFlow();
   const layoutSeqRef = useRef<number>(0);
   const manualPositionsRef = useRef<Record<string, { x: number; y: number }>>({});
+  const userSelectedZoomRef = useRef<boolean>(false);
   const timelineEndRef = useRef<HTMLDivElement | null>(null);
   const initialConfig = useMemo(() => loadStoredAgentConfig(), []);
 
@@ -99,6 +102,9 @@ const ArcCanvasInner: React.FC = () => {
     () => filterGraphByZoomAndDiff(graph, zoomLevel, onlyDiffAndBlast, searchQuery),
     [graph, zoomLevel, onlyDiffAndBlast, searchQuery]
   );
+
+  const boundedView = useMemo(() => capGraphForCanvas(filteredGraph), [filteredGraph]);
+  const renderGraph = boundedView.graph;
 
   const metrics = useMemo(() => computeCanvasMetrics(filteredGraph), [filteredGraph]);
 
@@ -162,11 +168,11 @@ const ArcCanvasInner: React.FC = () => {
         manualPositionsRef.current = {};
       }
       const seq = ++layoutSeqRef.current;
-      const positioned = await computeElkLayout(filteredGraph, respectManualPositions);
+      const positioned = await computeElkLayout(renderGraph, respectManualPositions);
       if (seq !== layoutSeqRef.current) return;
 
       const { nodes: nextNodes, edges: nextEdges } = buildReactFlowNodesAndEdges(
-        filteredGraph,
+        renderGraph,
         positioned.positions,
         manualPositionsRef.current,
         respectManualPositions,
@@ -177,6 +183,12 @@ const ArcCanvasInner: React.FC = () => {
       setRfNodes(nextNodes);
       setRfEdges(nextEdges);
 
+      if (boundedView.truncatedNodes > 0 || boundedView.truncatedEdges > 0) {
+        setStatusToast(
+          `Showing ${renderGraph.nodes.length}/${filteredGraph.nodes.length} nodes & ${renderGraph.edges.length}/${filteredGraph.edges.length} edges for responsiveness — use Search or C4 L2/L1 to focus.`
+        );
+      }
+
       window.requestAnimationFrame(() => {
         window.requestAnimationFrame(() => {
           if (seq === layoutSeqRef.current) {
@@ -185,7 +197,18 @@ const ArcCanvasInner: React.FC = () => {
         });
       });
     },
-    [filteredGraph, fitView, handleExtractInterface, handleNavigateToSource, setRfEdges, setRfNodes]
+    [
+      boundedView.truncatedEdges,
+      boundedView.truncatedNodes,
+      filteredGraph.edges.length,
+      filteredGraph.nodes.length,
+      fitView,
+      handleExtractInterface,
+      handleNavigateToSource,
+      renderGraph,
+      setRfEdges,
+      setRfNodes
+    ]
   );
 
   useEffect(() => {
@@ -275,8 +298,22 @@ const ArcCanvasInner: React.FC = () => {
         agentRunning: reduced.agentRunning,
         agentSteps: reduced.agentSteps
       };
-      if (reduced.graph !== prev.graph) setGraph(reduced.graph);
-      if (reduced.statusToast !== prev.statusToast) setStatusToast(reduced.statusToast);
+      let autoZoomToast: string | null = null;
+      if (reduced.graph !== prev.graph) {
+        setGraph(reduced.graph);
+        if (!userSelectedZoomRef.current) {
+          const autoZoom = selectInitialZoomLevel(reduced.graph);
+          setZoomLevel(autoZoom);
+          if (autoZoom !== 'L3_COMPONENT') {
+            autoZoomToast = `Large repository (${reduced.graph.nodes.length} nodes) — opened at ${autoZoom === 'L2_CONTAINER' ? 'C4 L2 Containers' : 'C4 L1 System'} for responsiveness.`;
+          }
+        }
+      }
+      if (autoZoomToast) {
+        setStatusToast(autoZoomToast);
+      } else if (reduced.statusToast !== prev.statusToast) {
+        setStatusToast(reduced.statusToast);
+      }
       if (reduced.theme) document.documentElement.dataset.theme = reduced.theme;
       if (reduced.saveLoadedConfig) {
         setAgentBaseUrl(reduced.agentBaseUrl);
@@ -391,6 +428,7 @@ const ArcCanvasInner: React.FC = () => {
         searchQuery={searchQuery}
         metrics={metrics}
         onChangeZoomLevel={(lvl) => {
+          userSelectedZoomRef.current = true;
           setZoomLevel(lvl);
           sendIdeMessage({ type: 'CHANGE_ZOOM_LEVEL', level: lvl });
         }}
@@ -431,6 +469,8 @@ const ArcCanvasInner: React.FC = () => {
             edgeTypes={edgeTypes}
             snapToGrid={snapToGrid}
             snapGrid={[20, 20]}
+            minZoom={0.02}
+            onlyRenderVisibleElements
             fitView
           >
             <Background
