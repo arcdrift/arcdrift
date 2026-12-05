@@ -119,7 +119,11 @@ jobs:
           files: release-artifacts/*
 
       - name: Publish to JetBrains Marketplace
-        if: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN != '' }}
         env:
           JETBRAINS_MARKETPLACE_TOKEN: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN }}
-        run: ./gradlew -ParcdriftVersion="${GITHUB_REF_NAME#v}" :arcdrift-intellij:publishPlugin
+        run: |
+          if [ -z "${JETBRAINS_MARKETPLACE_TOKEN:-}" ]; then
+            echo "JETBRAINS_MARKETPLACE_TOKEN not set; skipping Marketplace publish."
+            exit 0
+          fi
+          ./gradlew -ParcdriftVersion="${GITHUB_REF_NAME#v}" :arcdrift-intellij:publishPlugin
