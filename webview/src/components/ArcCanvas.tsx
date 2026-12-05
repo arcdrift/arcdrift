@@ -26,6 +26,7 @@ import {
   computeCanvasMetrics,
   DEMO_FALLBACK_GRAPH,
   filterGraphByZoomAndDiff,
+  isIdeBridgeConnected,
   pluralize,
   selectInitialZoomLevel,
   sendIdeMessage
@@ -56,11 +57,11 @@ import {
 } from './canvas/canvasActions';
 
 const nodeTypes = {
-  c4Card: C4NodeCard
+  c4Card: React.memo(C4NodeCard)
 };
 
 const edgeTypes = {
-  constraintEdge: ConstraintEdge
+  constraintEdge: React.memo(ConstraintEdge)
 };
 
 const ArcCanvasInner: React.FC = () => {
@@ -77,6 +78,11 @@ const ArcCanvasInner: React.FC = () => {
   const [sandboxPreviewMode, setSandboxPreviewMode] = useState<boolean>(false);
   const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
   const [searchQuery, setSearchQuery] = useState<string>('');
+  const [debouncedSearchQuery, setDebouncedSearchQuery] = useState<string>('');
+  useEffect(() => {
+    const timer = window.setTimeout(() => setDebouncedSearchQuery(searchQuery), 180);
+    return () => window.clearTimeout(timer);
+  }, [searchQuery]);
   const [statusToast, setStatusToast] = useState<string>(
     'Ready — Architecture Control Plane active'
   );
@@ -94,13 +100,14 @@ const ArcCanvasInner: React.FC = () => {
   const [agentPromptText, setAgentPromptText] = useState<string>('');
   const [agentRunning, setAgentRunning] = useState<boolean>(false);
   const [agentSteps, setAgentSteps] = useState<AgentStepEvent[]>([]);
+  const [scanning, setScanning] = useState<boolean>(false);
 
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<Node>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<Edge>([]);
 
   const filteredGraph = useMemo(
-    () => filterGraphByZoomAndDiff(graph, zoomLevel, onlyDiffAndBlast, searchQuery),
-    [graph, zoomLevel, onlyDiffAndBlast, searchQuery]
+    () => filterGraphByZoomAndDiff(graph, zoomLevel, onlyDiffAndBlast, debouncedSearchQuery),
+    [graph, zoomLevel, onlyDiffAndBlast, debouncedSearchQuery]
   );
 
   const boundedView = useMemo(() => capGraphForCanvas(filteredGraph), [filteredGraph]);
@@ -192,7 +199,7 @@ const ArcCanvasInner: React.FC = () => {
       window.requestAnimationFrame(() => {
         window.requestAnimationFrame(() => {
           if (seq === layoutSeqRef.current) {
-            void fitView({ padding: 0.18, duration: 160 });
+            void fitView({ padding: 0.16, duration: 160, minZoom: 0.35, maxZoom: 1.2 });
           }
         });
       });
@@ -216,7 +223,13 @@ const ArcCanvasInner: React.FC = () => {
   }, [rebuildFlowLayout]);
 
   useEffect(() => {
-    timelineEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    const el = timelineEndRef.current;
+    const container = el?.parentElement;
+    if (!el || !container) return;
+    const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (agentSteps.length <= 1 || distanceFromBottom < 120) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
   }, [agentSteps]);
 
   const configSaverRef = useRef(
@@ -305,7 +318,7 @@ const ArcCanvasInner: React.FC = () => {
           const autoZoom = selectInitialZoomLevel(reduced.graph);
           setZoomLevel(autoZoom);
           if (autoZoom !== 'L3_COMPONENT') {
-            autoZoomToast = `Large repository (${reduced.graph.nodes.length} nodes) — opened at ${autoZoom === 'L2_CONTAINER' ? 'C4 L2 Containers' : 'C4 L1 System'} for responsiveness.`;
+            autoZoomToast = `Large repository (${reduced.graph.nodes.length} nodes) — opened at C4 L2 Containers for responsiveness.`;
           }
         }
       }
@@ -336,6 +349,7 @@ const ArcCanvasInner: React.FC = () => {
       }
       if (reduced.agentSteps !== prev.agentSteps) setAgentSteps(reduced.agentSteps);
       if (reduced.agentRunning !== prev.agentRunning) setAgentRunning(reduced.agentRunning);
+      if (reduced.scanning !== undefined) setScanning(reduced.scanning);
     };
     window.__arcdriftReceiveMessage = receiveHandler;
     if (
@@ -391,21 +405,44 @@ const ArcCanvasInner: React.FC = () => {
   }, [agentApiKey, agentBaseUrl, agentModels.length, graph]);
 
   const handleRunOpenAiAgent = useCallback(() => {
+    const {
+      graph: latestGraph,
+      agentBaseUrl: latestBaseUrl,
+      agentModel: latestModel,
+      agentApiKey: latestApiKey,
+      agentMaxTurns: latestMaxTurns
+    } = inboundStateRef.current;
     const action = buildRunOpenAiAgentAction(
-      inboundStateRef.current.graph,
+      latestGraph,
       agentPromptText,
-      agentBaseUrl,
-      agentModel,
-      agentApiKey,
-      agentMaxTurns
+      latestBaseUrl,
+      latestModel,
+      latestApiKey,
+      latestMaxTurns
     );
-    persistAgentConfig(agentBaseUrl, agentModel, agentApiKey, action.sanitizedTurns, true);
+    persistAgentConfig(latestBaseUrl, latestModel, latestApiKey, action.sanitizedTurns, true);
+    if (!isIdeBridgeConnected()) {
+      const disconnectedStep: AgentStepEvent = {
+        kind: 'error',
+        title: 'IDE bridge is not connected',
+        detail: 'Agent execution requires an active IntelliJ / ArcDrift host connection.',
+        turn: 0,
+        maxTurns: action.sanitizedTurns,
+        done: true,
+        success: false
+      };
+      inboundStateRef.current.agentRunning = false;
+      inboundStateRef.current.agentSteps = [...inboundStateRef.current.agentSteps, disconnectedStep];
+      setAgentRunning(false);
+      setAgentSteps(inboundStateRef.current.agentSteps);
+      return;
+    }
     inboundStateRef.current.agentRunning = true;
     inboundStateRef.current.agentSteps = [action.initialStep];
     setAgentRunning(true);
     setAgentSteps([action.initialStep]);
     sendIdeMessage(action.message);
-  }, [agentApiKey, agentBaseUrl, agentMaxTurns, agentModel, agentPromptText, persistAgentConfig]);
+  }, [agentPromptText, persistAgentConfig]);
 
   const handleCancelAgent = useCallback(() => {
     sendIdeMessage({ type: 'CANCEL_AGENT_RUN' });
@@ -501,14 +538,21 @@ const ArcCanvasInner: React.FC = () => {
             />
           </ReactFlow>
 
-          {rfNodes.length === 0 && (
+          {(scanning || (rfNodes.length === 0 && filteredGraph.nodes.length === 0)) && (
             <CanvasEmptyOverlay
               onlyDiffAndBlast={onlyDiffAndBlast}
               totalNodes={graph.nodes.length}
+              scanning={scanning}
+              projectName={graph.projectName}
               onResetFilters={() => {
                 setOnlyDiffAndBlast(false);
                 setSearchQuery('');
-                setZoomLevel('L3_COMPONENT');
+                const resetLevel = selectInitialZoomLevel(graph);
+                userSelectedZoomRef.current = false;
+                if (resetLevel !== zoomLevel) {
+                  setZoomLevel(resetLevel);
+                  sendIdeMessage({ type: 'CHANGE_ZOOM_LEVEL', level: resetLevel });
+                }
               }}
               onRefresh={() => {
                 sendIdeMessage({ type: 'REQUEST_INITIAL_GRAPH' });
@@ -543,30 +587,51 @@ const ArcCanvasInner: React.FC = () => {
             onChangeBaseUrl={(v) => {
               inboundStateRef.current.agentBaseUrl = v;
               setAgentBaseUrl(v);
-              persistAgentConfig(v, agentModel, agentApiKey, agentMaxTurns);
+              persistAgentConfig(
+                v,
+                inboundStateRef.current.agentModel,
+                inboundStateRef.current.agentApiKey,
+                inboundStateRef.current.agentMaxTurns
+              );
             }}
             onChangeModel={(v) => {
               inboundStateRef.current.agentModel = v;
               setAgentModel(v);
-              persistAgentConfig(agentBaseUrl, v, agentApiKey, agentMaxTurns);
+              persistAgentConfig(
+                inboundStateRef.current.agentBaseUrl,
+                v,
+                inboundStateRef.current.agentApiKey,
+                inboundStateRef.current.agentMaxTurns
+              );
             }}
             onChangeApiKey={(v) => {
               inboundStateRef.current.agentApiKey = v;
               setAgentApiKey(v);
-              persistAgentConfig(agentBaseUrl, agentModel, v, agentMaxTurns);
+              persistAgentConfig(
+                inboundStateRef.current.agentBaseUrl,
+                inboundStateRef.current.agentModel,
+                v,
+                inboundStateRef.current.agentMaxTurns
+              );
             }}
             onChangeMaxTurns={(v) => {
               inboundStateRef.current.agentMaxTurns = v;
               setAgentMaxTurns(v);
-              persistAgentConfig(agentBaseUrl, agentModel, agentApiKey, v);
+              persistAgentConfig(
+                inboundStateRef.current.agentBaseUrl,
+                inboundStateRef.current.agentModel,
+                inboundStateRef.current.agentApiKey,
+                v
+              );
             }}
             onChangePromptText={setAgentPromptText}
             onFetchModels={() => {
-              persistAgentConfig(agentBaseUrl, agentModel, agentApiKey, agentMaxTurns, true);
+              const { agentBaseUrl: b, agentModel: m, agentApiKey: k, agentMaxTurns: t } = inboundStateRef.current;
+              persistAgentConfig(b, m, k, t, true);
               sendIdeMessage({
                 type: 'FETCH_AGENT_MODELS',
-                baseUrl: agentBaseUrl,
-                apiKey: agentApiKey
+                baseUrl: b,
+                apiKey: k
               });
             }}
             onRunAgent={handleRunOpenAiAgent}

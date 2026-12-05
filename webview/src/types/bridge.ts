@@ -161,4 +161,5 @@ export type IncomingIdeMessage =
     }
   | { type: 'AGENT_MODELS_LOADED'; models: string[]; baseUrl: string; error?: string }
   | { type: 'AGENT_STEP'; step: AgentStepEvent }
-  | { type: 'AGENT_PROGRESS'; logLine: string; done?: boolean; success?: boolean };
+  | { type: 'AGENT_PROGRESS'; logLine: string; done?: boolean; success?: boolean }
+  | { type: 'SCAN_IN_PROGRESS'; projectName?: string };

@@ -183,6 +183,16 @@ object JavaAstSourceMutator : JvmAstSourceRewriter {
             stubCu.findAll(AnnotationExpr::class.java).any { it.nameAsString.substringAfterLast('.') == simpleName }
     }
 
+    private fun collectReferencedTypeNames(methodsText: String): Set<String> {
+        val wrapped = "interface __ArcStub {\n$methodsText\n}\n"
+        val stubCu = parseCu(wrapped) ?: return emptySet()
+        val names = HashSet<String>()
+        stubCu.findAll(ClassOrInterfaceType::class.java).forEach { names.add(it.nameAsString) }
+        stubCu.findAll(NameExpr::class.java).forEach { names.add(it.nameAsString) }
+        stubCu.findAll(AnnotationExpr::class.java).forEach { names.add(it.nameAsString.substringAfterLast('.')) }
+        return names
+    }
+
     override fun extractNeededImports(
         srcText: String,
         methodsText: String,
@@ -192,8 +202,9 @@ object JavaAstSourceMutator : JvmAstSourceRewriter {
     ): List<String> {
         val result = collectReferencedImportLines(srcText, methodsText).toMutableList()
         if (srcPkg.isNotEmpty() && srcPkg != targetPkg) {
+            val referencedNames = collectReferencedTypeNames(methodsText)
             for (node in graphNodes) {
-                if (node.parentId == srcPkg && containsTypeReference(methodsText, node.label)) {
+                if (node.parentId == srcPkg && node.label in referencedNames) {
                     val stmt = "import ${node.id};"
                     if (stmt !in result) result.add(stmt)
                 }

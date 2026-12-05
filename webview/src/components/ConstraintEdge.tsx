@@ -1,5 +1,5 @@
 import React from 'react';
-import { BaseEdge, EdgeLabelRenderer, EdgeProps, getSmoothStepPath } from '@xyflow/react';
+import { BaseEdge, EdgeLabelRenderer, EdgeProps, getBezierPath } from '@xyflow/react';
 import { ArcEdge } from '../types/bridge';
 
 export interface ConstraintEdgeData extends Record<string, unknown> {
@@ -23,25 +23,25 @@ export const ConstraintEdge: React.FC<EdgeProps> = ({
   const edgeData = data as ConstraintEdgeData | undefined;
   const arcEdge = edgeData?.arcEdge;
 
+  const idHash = id.split('').reduce((acc, ch) => (acc * 31 + ch.charCodeAt(0)) | 0, 0);
   const isMultiLayerSpan = Math.abs(targetY - sourceY) > 240;
-  const bendCenterY = isMultiLayerSpan ? sourceY + 44 : undefined;
+  const curvature = 0.25 + (Math.abs(idHash) % 4) * 0.08;
 
-  const [edgePath, rawLabelX, rawLabelY] = getSmoothStepPath({
+  const [edgePath, rawLabelX, rawLabelY] = getBezierPath({
     sourceX,
     sourceY,
     sourcePosition,
     targetX,
     targetY,
     targetPosition,
-    borderRadius: 8,
-    offset: 24,
-    centerY: bendCenterY
+    curvature
   });
 
-  // If an edge jumps across an intermediate layer, route its horizontal jog at (sourceY + 44)
-  // in the inter-layer gap and place the label along the vertical corridor at targetX.
-  const labelX = isMultiLayerSpan ? targetX : rawLabelX;
-  const labelY = isMultiLayerSpan ? targetY - 38 : rawLabelY;
+  // Place label at edge midpoint with a small deterministic stagger for long-span edges
+  // so multiple edges targeting the same node don't pile their labels at the same pixel.
+  const staggerY = isMultiLayerSpan ? ((Math.abs(idHash) % 5) - 2) * 18 : 0;
+  const labelX = rawLabelX;
+  const labelY = rawLabelY + staggerY;
 
   const isViolation =
     arcEdge?.diffStatus === 'VIOLATION' || arcEdge?.kind === 'FORBIDDEN_RULE';
@@ -65,11 +65,16 @@ export const ConstraintEdge: React.FC<EdgeProps> = ({
     arcEdge?.label ||
     (isViolation ? 'Boundary Violation' : isCycle ? 'Cyclic Dependency' : undefined);
 
-  // Keep violation pills compact on the edge itself (the full rule explanation is inside the node card)
-  const compactLabel =
-    isViolation && fullLabel && fullLabel.length > 28
-      ? fullLabel.replace(/^(\[[^\]]+\])\s+.*$/, '$1 violation')
-      : fullLabel;
+  // Keep violation and multi-endpoint contract pills compact on the edge itself (full text stays in hover tooltip)
+  let compactLabel = fullLabel;
+  if (isViolation && fullLabel && fullLabel.length > 28) {
+    compactLabel = fullLabel.replace(/^(\[[^\]]+\])\s+.*$/, '$1 violation');
+  } else if (isContract && fullLabel && fullLabel.includes(', ')) {
+    const parts = fullLabel.split(', ').filter(Boolean);
+    if (parts.length > 1) {
+      compactLabel = `${parts[0]} (+${parts.length - 1})`;
+    }
+  }
 
   return (
     <>
@@ -101,6 +106,9 @@ export const ConstraintEdge: React.FC<EdgeProps> = ({
               fontWeight: 500,
               pointerEvents: 'all',
               cursor: 'pointer',
+              maxWidth: 190,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
               whiteSpace: 'nowrap',
               boxShadow: '0 4px 10px rgba(0, 0, 0, 0.65)',
               zIndex: 30

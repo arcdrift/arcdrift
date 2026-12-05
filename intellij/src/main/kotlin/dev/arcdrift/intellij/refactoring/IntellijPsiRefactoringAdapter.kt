@@ -95,6 +95,13 @@ class IntellijPsiRefactoringAdapter(
 
         val prefix = cmd.targetNodeId.substringBeforeLast('.', "")
         val newFqName = if (prefix.isNotEmpty()) "$prefix.${cmd.newSimpleName}" else cmd.newSimpleName
+        if (newFqName != cmd.targetNodeId && findJavaPsiClass(newFqName) != null) {
+            return RefactoringResult(
+                success = false,
+                summary = "Cannot rename '${cmd.targetNodeId}' to '${cmd.newSimpleName}': '$newFqName' already exists.",
+                errorMessage = "RENAME_CONFLICT"
+            )
+        }
         var renamed = false
         var touchedPath: String? = null
         val action = Runnable {
@@ -181,12 +188,14 @@ class IntellijPsiRefactoringAdapter(
                 JavaCodeStyleManager.getInstance(project).shortenClassReferences(sourceClass)
                 CodeStyleManager.getInstance(project).reformat(sourceClass)
                 com.intellij.psi.PsiDocumentManager.getInstance(project).commitAllDocuments()
-                com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().saveAllDocuments()
                 modified = true
                 if (sourceClass.isValid) {
                     touchedPath = sourceClass.containingFile?.virtualFile?.path
                 }
             })
+            if (modified) {
+                com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().saveAllDocuments()
+            }
         }
         if (ApplicationManager.getApplication().isDispatchThread) action.run()
         else ApplicationManager.getApplication().invokeAndWait(action)
@@ -274,14 +283,18 @@ class IntellijPsiRefactoringAdapter(
                                 !method.hasModifierProperty(com.intellij.psi.PsiModifier.STATIC) &&
                                 (cmd.memberNames.isEmpty() || method.name in cmd.memberNames)
                             ) {
+                                val paramsText = method.parameterList.parameters.joinToString(", ") { p ->
+                                    "${p.type.canonicalText} ${p.name}"
+                                }
                                 val sig = factory.createMethodFromText(
-                                    "${method.returnType?.presentableText ?: "void"} ${method.name}${method.parameterList.text};",
+                                    "${method.returnType?.canonicalText ?: "void"} ${method.name}($paramsText);",
                                     createdIface
                                 )
                                 createdIface.add(sig)
                             }
                         }
-                        targetDir.add(createdIface)
+                        val addedIface = targetDir.add(createdIface)
+                        JavaCodeStyleManager.getInstance(project).shortenClassReferences(addedIface)
                     }
                     val alreadyImpl = liveSource.implementsList?.referenceElements?.any {
                         it.qualifiedName == ifaceFqName || it.referenceName == cmd.interfaceSimpleName

@@ -187,7 +187,8 @@ object BlastRadiusDiffer {
         }
 
         val baseCycles = TarjanCycleDetector.findCycles(baseline).size
-        val currCycles = TarjanCycleDetector.findCycles(current).size
+        val currCycleList = TarjanCycleDetector.findCycles(current)
+        val currCycles = currCycleList.size
 
         val baseCoupling = computeAverageDegree(baseline)
         val currCoupling = computeAverageDegree(current)
@@ -198,7 +199,8 @@ object BlastRadiusDiffer {
         }
 
         val annotatedDiffGraph = TarjanCycleDetector.annotateGraphWithCycles(
-            current.copy(nodes = mergedNodes, edges = mergedEdges)
+            current.copy(nodes = mergedNodes, edges = mergedEdges),
+            precomputedCycles = currCycleList
         )
 
         return BlastRadiusReport(

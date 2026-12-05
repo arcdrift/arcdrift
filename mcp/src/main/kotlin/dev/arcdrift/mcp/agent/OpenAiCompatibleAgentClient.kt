@@ -294,7 +294,11 @@ class OpenAiCompatibleAgentClient(
                 (contentText.isNotEmpty() && normalizedToolCalls.isNotEmpty()) ||
                 (strippedContentForThought.isNotEmpty() && inlineToolMatches.isNotEmpty())
             ) {
-                val displayContent = if (inlineToolMatches.isNotEmpty()) strippedContentForThought else contentText
+                val displayContent = if (normalizedToolCalls.isEmpty() && inlineToolMatches.isNotEmpty()) {
+                    strippedContentForThought
+                } else {
+                    contentText
+                }
                 val combinedDetail = when {
                     reasoningText.isNotEmpty() && displayContent.isNotEmpty() ->
                         "<think>\n$reasoningText\n</think>\n\n$displayContent"
@@ -342,10 +346,14 @@ class OpenAiCompatibleAgentClient(
                         "Error: Malformed JSON arguments for tool '${tc.name}': ${parsedArgsResult.exceptionOrNull()?.message}"
                     }
 
+                    val cappedToolOutput = if (toolOutput.length > 65_536) {
+                        toolOutput.take(65_536) + "\n...[truncated ${toolOutput.length - 65_536} chars]"
+                    } else toolOutput
+
                     emit(
                         kind = "tool_result",
                         title = "Result from ${tc.name}",
-                        detail = toolOutput,
+                        detail = cappedToolOutput.take(16_384),
                         turn = steps
                     )
 
@@ -354,9 +362,19 @@ class OpenAiCompatibleAgentClient(
                             put("role", "tool")
                             put("tool_call_id", tc.id)
                             put("name", tc.name)
-                            put("content", toolOutput)
+                            put("content", cappedToolOutput)
                         }
                     )
+                }
+                // Keep conversation history bounded across long agent runs (preserve system + initial user prompt)
+                // and never leave orphaned `role: "tool"` messages without their preceding `assistant` `tool_calls`.
+                while (messages.size > 42) {
+                    messages.removeAt(2)
+                    while (messages.size > 2 &&
+                        messages[2]["role"].asJsonPrimitiveOrNull()?.contentOrNull == "tool"
+                    ) {
+                        messages.removeAt(2)
+                    }
                 }
                 continue
             }

@@ -82,7 +82,8 @@ object SpringHiltSemanticEnricher {
 
     fun extractRestContracts(
         uClass: UClass,
-        dtoFieldsBySimpleName: Map<String, Map<String, String>> = emptyMap()
+        dtoFieldsBySimpleName: Map<String, Map<String, String>> = emptyMap(),
+        candidateRequestDtosOut: MutableMap<String, List<String>>? = null
     ): List<ContractEndpoint> {
         val baseMapping = uClass.uAnnotations
             .firstOrNull { annotationShortName(it) == "RequestMapping" }
@@ -128,16 +129,18 @@ object SpringHiltSemanticEnricher {
                 } ?: ktPsiReturnType ?: ""
                 val unwrappedReturnDto = unwrapDtoName(rawReturnType)
 
+                val candidateDtos = if (httpVerb in setOf("POST", "PUT", "PATCH")) {
+                    method.uastParameters.mapNotNull { unwrapDtoName(it.type.presentableText) }
+                } else emptyList()
                 val requestDto = method.uastParameters.firstNotNullOfOrNull { param ->
                     val hasRequestBody = param.uAnnotations.any {
                         annotationShortName(it) == "RequestBody"
                     }
                     if (hasRequestBody) unwrapDtoName(param.type.presentableText) else null
-                } ?: if (httpVerb in setOf("POST", "PUT", "PATCH")) {
-                    method.uastParameters
-                        .mapNotNull { unwrapDtoName(it.type.presentableText) }
-                        .firstOrNull { it in dtoFieldsBySimpleName }
-                } else null
+                } ?: candidateDtos.firstOrNull { it in dtoFieldsBySimpleName }
+                if (requestDto == null && candidateDtos.isNotEmpty() && candidateRequestDtosOut != null) {
+                    candidateRequestDtosOut["$httpVerb $fullPath"] = candidateDtos
+                }
 
                 val reqFields = linkedMapOf<String, String>()
                 if (requestDto != null) {

@@ -59,7 +59,8 @@ internal class AgentToolExecutor(
             ".npmrc",
             ".pypirc",
             ".netrc",
-            "local.properties"
+            "local.properties",
+            "gradle.properties"
         )
     }
 
@@ -67,7 +68,11 @@ internal class AgentToolExecutor(
         val rootCanonical = runCatching { root.canonicalFile }.getOrDefault(root.absoluteFile)
         val rel = target.relativeToOrSelf(rootCanonical).invariantSeparatorsPath
         val segments = rel.split('/').filter { it.isNotEmpty() }
-        if (segments.any { it.lowercase() == ".git" }) return true
+        if (segments.any { seg ->
+                val lower = seg.lowercase()
+                lower == ".git" || lower == ".gradle" || lower == ".gradle-user-home"
+            }
+        ) return true
         val fileNameLower = target.name.lowercase()
         if (fileNameLower in SENSITIVE_READ_FILE_NAMES || fileNameLower.startsWith(".env.")) return true
         return false

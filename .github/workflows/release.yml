@@ -53,8 +53,6 @@ jobs:
   release:
     needs: standalone
     runs-on: ubuntu-latest
-    env:
-      JETBRAINS_MARKETPLACE_TOKEN: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN }}
     steps:
       - uses: actions/checkout@v7
 
@@ -121,7 +119,7 @@ jobs:
           files: release-artifacts/*
 
       - name: Publish to JetBrains Marketplace
-        if: ${{ env.JETBRAINS_MARKETPLACE_TOKEN != '' }}
+        if: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN != '' }}
         env:
           JETBRAINS_MARKETPLACE_TOKEN: ${{ secrets.JETBRAINS_MARKETPLACE_TOKEN }}
         run: ./gradlew -ParcdriftVersion="${GITHUB_REF_NAME#v}" :arcdrift-intellij:publishPlugin

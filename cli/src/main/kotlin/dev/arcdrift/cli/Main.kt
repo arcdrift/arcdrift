@@ -52,7 +52,7 @@ class ArcRootCommand(
     override fun help(context: Context): String = "ArcDrift — The AI Architecture Control Plane, Spec-and-Verify Engine & MCP Server."
 
     init {
-        versionOption(versionString ?: ArcRootCommand::class.java.`package`?.implementationVersion ?: "0.1.0")
+        versionOption(versionString ?: ArcRootCommand::class.java.`package`?.implementationVersion ?: "0.1.1")
     }
 
     override fun run() = Unit
@@ -510,6 +510,8 @@ fun buildArcCli(
 
 /** Exit code returned for invalid arguments/options so CI can distinguish usage errors from architectural drift (`1`). */
 internal const val USAGE_ERROR_EXIT_CODE = 2
+/** Exit code returned for unexpected runtime errors so CI can distinguish crashes from architectural drift (`1`). */
+internal const val RUNTIME_ERROR_EXIT_CODE = 3
 
 internal fun exitCodeFor(error: com.github.ajalt.clikt.core.CliktError): Int =
     if (error is UsageError) USAGE_ERROR_EXIT_CODE else error.statusCode
@@ -521,5 +523,8 @@ fun main(args: Array<String>) {
     } catch (e: com.github.ajalt.clikt.core.CliktError) {
         cli.echoFormattedHelp(e)
         kotlin.system.exitProcess(exitCodeFor(e))
+    } catch (e: Throwable) {
+        System.err.println("Error: ${e.message ?: e::class.simpleName}")
+        kotlin.system.exitProcess(RUNTIME_ERROR_EXIT_CODE)
     }
 }

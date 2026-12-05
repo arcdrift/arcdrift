@@ -112,6 +112,7 @@ object PolyglotRepoScanner {
         val tsTypeDefinitions = linkedMapOf<String, Map<String, String>>()
         val tsTypeParents = linkedMapOf<String, MutableList<String>>()
         val tsSdkMethods = linkedMapOf<String, ContractEndpoint>()
+        val ambiguousBareSdkMethods = mutableSetOf<String>()
         val tsSdkCallsByNodeId = linkedMapOf<String, List<Pair<String, String>>>()
         val pyModelDefinitions = linkedMapOf<String, Map<String, String>>()
         val pyModelParents = linkedMapOf<String, MutableList<String>>()
@@ -198,7 +199,19 @@ object PolyglotRepoScanner {
                     for ((childName, parents) in tsAst.typeParents) {
                         tsTypeParents.getOrPut(childName) { mutableListOf() }.addAll(parents)
                     }
-                    tsSdkMethods.putAll(tsAst.sdkMethods)
+                    for ((methodKey, endpoint) in tsAst.sdkMethods) {
+                        if ('.' !in methodKey) {
+                            val existing = tsSdkMethods[methodKey]
+                            if (existing == null && methodKey !in ambiguousBareSdkMethods) {
+                                tsSdkMethods[methodKey] = endpoint
+                            } else if (existing != null && existing != endpoint) {
+                                tsSdkMethods.remove(methodKey)
+                                ambiguousBareSdkMethods.add(methodKey)
+                            }
+                        } else {
+                            tsSdkMethods[methodKey] = endpoint
+                        }
+                    }
                     val filteredContracts = if (ignoreConfig.isEmpty) {
                         tsAst.contracts
                     } else {

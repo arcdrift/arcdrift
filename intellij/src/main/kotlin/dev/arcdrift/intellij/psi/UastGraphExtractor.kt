@@ -1,8 +1,10 @@
 package dev.arcdrift.intellij.psi
 
 import com.intellij.ide.highlighter.JavaFileType
+import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.application.ReadAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.progress.ProgressManager
 import com.intellij.openapi.project.DumbService
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.vfs.VfsUtil
@@ -139,125 +141,163 @@ object UastGraphExtractor {
 
         val rootPrefix = rootDir?.invariantSeparatorsPath?.trimEnd('/')
 
-        return ReadAction.compute<ArcGraph, RuntimeException> {
-            val isDumb = DumbService.isDumb(project)
-            val psiManager = PsiManager.getInstance(project)
-            val psiFileFactory = PsiFileFactory.getInstance(project)
+        fun toRelOrOriginalPath(rawPath: String): String {
+            val norm = rawPath.replace('\\', '/')
+            return if (rootPrefix != null && norm.startsWith("$rootPrefix/")) {
+                norm.removePrefix("$rootPrefix/")
+            } else {
+                norm
+            }
+        }
 
-            val indexedVirtualFiles = if (!isDumb) {
+        val indexedVirtualFiles = runCancellableReadAction(project) {
+            if (DumbService.isDumb(project)) {
+                emptyList()
+            } else {
                 val scope = GlobalSearchScope.projectScope(project)
                 val javaFiles = FileTypeIndex.getFiles(JavaFileType.INSTANCE, scope)
                 val kotlinFiles = FileTypeIndex.getFiles(KotlinFileType.INSTANCE, scope)
                 (javaFiles + kotlinFiles).distinct()
-            } else {
-                emptyList()
+                    .filter { !it.path.contains("/src/test/") && !it.path.endsWith("ArchitectureTest.kt") }
             }
+        }
 
-            val fallbackPathByUFile = java.util.IdentityHashMap<UFile, String>()
-            val ktParsedFiles = mutableListOf<Pair<JvmParsedFileAst, String?>>()
-            val seenPaths = mutableSetOf<String>()
-            val uFiles = mutableListOf<UFile>()
+        val ktParsedFiles = mutableListOf<Pair<JvmParsedFileAst, String?>>()
+        val seenPaths = mutableSetOf<String>()
+        val uastSnapshots = mutableListOf<UastFileSnapshot>()
 
-            val fileDocManager = FileDocumentManager.getInstance()
-            val psiDocManager = PsiDocumentManager.getInstance(project)
+        // Parse indexed PSI files in small cancellable ReadAction batches so EDT WriteActions never freeze.
+        for (batch in indexedVirtualFiles.chunked(20)) {
+            ProgressManager.checkCanceled()
+            val batchResult = runCancellableReadAction(project) {
+                val psiManager = PsiManager.getInstance(project)
+                val psiFileFactory = PsiFileFactory.getInstance(project)
+                val fileDocManager = FileDocumentManager.getInstance()
+                val psiDocManager = PsiDocumentManager.getInstance(project)
 
-            fun toRelOrOriginalPath(rawPath: String): String {
-                val norm = rawPath.replace('\\', '/')
-                return if (rootPrefix != null && norm.startsWith("$rootPrefix/")) {
-                    norm.removePrefix("$rootPrefix/")
-                } else {
-                    norm
-                }
-            }
+                val batchKt = mutableListOf<Pair<JvmParsedFileAst, String?>>()
+                val batchSnapshots = mutableListOf<UastFileSnapshot>()
+                val batchSeen = mutableListOf<String>()
 
-            for (vf in indexedVirtualFiles) {
-                com.intellij.openapi.progress.ProgressManager.checkCanceled()
-                if (vf.path.contains("/src/test/") || vf.path.endsWith("ArchitectureTest.kt")) continue
-                val cachedDoc = fileDocManager.getCachedDocument(vf)
-                val fileType = if (vf.name.endsWith(".kt", ignoreCase = true)) KotlinFileType.INSTANCE else JavaFileType.INSTANCE
-                val isDirtyBuffer = cachedDoc != null && (psiDocManager.isUncommited(cachedDoc) || fileDocManager.isDocumentUnsaved(cachedDoc))
-                val psiFile = if (isDirtyBuffer) {
-                    runPsiSafely { psiFileFactory.createFileFromText(vf.name, fileType, cachedDoc.text) }.getOrNull()
-                        ?: psiManager.findFile(vf)
-                } else {
-                    psiManager.findFile(vf)
-                } ?: continue
-
-                seenPaths.add(vf.path.replace('\\', '/'))
-                val displayPath = toRelOrOriginalPath(vf.path)
-                var parsedAsKt = false
-                if (psiFile is KtFile) {
-                    runPsiSafely { KtPsiFileExtractor.parseKtFile(psiFile) }.getOrNull()?.let { ktAst ->
-                        ktParsedFiles.add(ktAst to displayPath)
-                        parsedAsKt = true
-                    }
-                }
-                if (!parsedAsKt) {
-                    val uFile = runPsiSafely { psiFile.toUElement(UFile::class.java) }.getOrNull()
-                    if (uFile != null) {
-                        fallbackPathByUFile[uFile] = displayPath
-                        uFiles.add(uFile)
-                    }
-                }
-            }
-
-            // Pick up any newly created or unindexed disk source files not yet present in FileTypeIndex
-            if (rootDir != null && diskFiles.isNotEmpty()) {
-                for (ioFile in diskFiles) {
-                    com.intellij.openapi.progress.ProgressManager.checkCanceled()
-                    val absPath = ioFile.invariantSeparatorsPath
-                    if (absPath in seenPaths) continue
-                    val vf = VfsUtil.findFileByIoFile(ioFile, false)
-                    val cachedDoc = vf?.let { fileDocManager.getCachedDocument(it) }
-                    val fileType = if (ioFile.extension.equals("kt", ignoreCase = true)) {
-                        KotlinFileType.INSTANCE
+                for (vf in batch) {
+                    ProgressManager.checkCanceled()
+                    val cachedDoc = fileDocManager.getCachedDocument(vf)
+                    val fileType = if (vf.name.endsWith(".kt", ignoreCase = true)) KotlinFileType.INSTANCE else JavaFileType.INSTANCE
+                    val isDirtyBuffer = cachedDoc != null && (psiDocManager.isUncommited(cachedDoc) || fileDocManager.isDocumentUnsaved(cachedDoc))
+                    val psiFile = if (isDirtyBuffer) {
+                        runPsiSafely { psiFileFactory.createFileFromText(vf.name, fileType, cachedDoc.text) }.getOrNull()
+                            ?: psiManager.findFile(vf)
                     } else {
-                        JavaFileType.INSTANCE
-                    }
-                    val psiFile = when {
-                        cachedDoc != null -> runPsiSafely {
-                            psiFileFactory.createFileFromText(ioFile.name, fileType, cachedDoc.text)
-                        }.getOrNull()
-                        else -> vf?.let { psiManager.findFile(it) }
-                    } ?: runPsiSafely {
-                        psiFileFactory.createFileFromText(ioFile.name, fileType, ioFile.readText(Charsets.UTF_8))
-                    }.getOrNull() ?: continue
+                        psiManager.findFile(vf)
+                    } ?: continue
 
-                    seenPaths.add(absPath)
-                    val relPath = ioFile.relativeTo(rootDir).invariantSeparatorsPath
+                    batchSeen.add(vf.path.replace('\\', '/'))
+                    val displayPath = toRelOrOriginalPath(vf.path)
                     var parsedAsKt = false
                     if (psiFile is KtFile) {
                         runPsiSafely { KtPsiFileExtractor.parseKtFile(psiFile) }.getOrNull()?.let { ktAst ->
-                            ktParsedFiles.add(ktAst to relPath)
+                            batchKt.add(ktAst to displayPath)
                             parsedAsKt = true
                         }
                     }
                     if (!parsedAsKt) {
                         val uFile = runPsiSafely { psiFile.toUElement(UFile::class.java) }.getOrNull()
                         if (uFile != null) {
-                            fallbackPathByUFile[uFile] = relPath
-                            uFiles.add(uFile)
+                            batchSnapshots.add(snapshotUFile(uFile, displayPath))
                         }
                     }
                 }
+                Triple(batchKt, batchSnapshots, batchSeen)
             }
-
-            val mergedRules = (existingRules + polyglotScannedGraph?.rules.orEmpty()).distinctBy { it.id }
-
-            extractFromUFiles(
-                projectName = project.name,
-                uFiles = uFiles,
-                existingRules = mergedRules,
-                supplementalNodes = polyglotScannedGraph?.nodes.orEmpty(),
-                supplementalEdges = polyglotScannedGraph?.edges.orEmpty(),
-                fallbackPathByUFile = fallbackPathByUFile,
-                ktParsedFiles = ktParsedFiles,
-                specCoordsById = specCoordsById,
-                openApiOperations = openApiResult?.operations.orEmpty(),
-                openApiSchemas = openApiResult?.schemas.orEmpty(),
-                upstreamManifest = upstreamManifest
-            )
+            ktParsedFiles.addAll(batchResult.first)
+            uastSnapshots.addAll(batchResult.second)
+            seenPaths.addAll(batchResult.third)
         }
+
+        // Pick up any newly created or unindexed disk source files not yet present in FileTypeIndex
+        if (rootDir != null && diskFiles.isNotEmpty()) {
+            val unindexedDiskFiles = diskFiles.filter { it.invariantSeparatorsPath !in seenPaths }
+            for (batch in unindexedDiskFiles.chunked(20)) {
+                ProgressManager.checkCanceled()
+                val diskTextByPath = batch.associate { it.invariantSeparatorsPath to runCatching { it.readText(Charsets.UTF_8) }.getOrNull() }
+                val batchResult = runCancellableReadAction(project) {
+                    val psiManager = PsiManager.getInstance(project)
+                    val psiFileFactory = PsiFileFactory.getInstance(project)
+                    val fileDocManager = FileDocumentManager.getInstance()
+
+                    val batchKt = mutableListOf<Pair<JvmParsedFileAst, String?>>()
+                    val batchSnapshots = mutableListOf<UastFileSnapshot>()
+                    val batchSeen = mutableListOf<String>()
+
+                    for (ioFile in batch) {
+                        ProgressManager.checkCanceled()
+                        val absPath = ioFile.invariantSeparatorsPath
+                        val vf = VfsUtil.findFileByIoFile(ioFile, false)
+                        val cachedDoc = vf?.let { fileDocManager.getCachedDocument(it) }
+                        val fileType = if (ioFile.extension.equals("kt", ignoreCase = true)) {
+                            KotlinFileType.INSTANCE
+                        } else {
+                            JavaFileType.INSTANCE
+                        }
+                        val psiFile = when {
+                            cachedDoc != null -> runPsiSafely {
+                                psiFileFactory.createFileFromText(ioFile.name, fileType, cachedDoc.text)
+                            }.getOrNull()
+                            else -> vf?.let { psiManager.findFile(it) }
+                        } ?: diskTextByPath[absPath]?.let { diskText ->
+                            runPsiSafely {
+                                psiFileFactory.createFileFromText(ioFile.name, fileType, diskText)
+                            }.getOrNull()
+                        } ?: continue
+
+                        batchSeen.add(absPath)
+                        val relPath = ioFile.relativeTo(rootDir).invariantSeparatorsPath
+                        var parsedAsKt = false
+                        if (psiFile is KtFile) {
+                            runPsiSafely { KtPsiFileExtractor.parseKtFile(psiFile) }.getOrNull()?.let { ktAst ->
+                                batchKt.add(ktAst to relPath)
+                                parsedAsKt = true
+                            }
+                        }
+                        if (!parsedAsKt) {
+                            val uFile = runPsiSafely { psiFile.toUElement(UFile::class.java) }.getOrNull()
+                            if (uFile != null) {
+                                batchSnapshots.add(snapshotUFile(uFile, relPath))
+                            }
+                        }
+                    }
+                    Triple(batchKt, batchSnapshots, batchSeen)
+                }
+                ktParsedFiles.addAll(batchResult.first)
+                uastSnapshots.addAll(batchResult.second)
+                seenPaths.addAll(batchResult.third)
+            }
+        }
+
+        val mergedRules = (existingRules + polyglotScannedGraph?.rules.orEmpty()).distinctBy { it.id }
+
+        return assembleFromSnapshots(
+            projectName = project.name,
+            uastSnapshots = uastSnapshots,
+            existingRules = mergedRules,
+            supplementalNodes = polyglotScannedGraph?.nodes.orEmpty(),
+            supplementalEdges = polyglotScannedGraph?.edges.orEmpty(),
+            ktParsedFiles = ktParsedFiles,
+            specCoordsById = specCoordsById,
+            openApiOperations = openApiResult?.operations.orEmpty(),
+            openApiSchemas = openApiResult?.schemas.orEmpty(),
+            upstreamManifest = upstreamManifest
+        )
+    }
+
+    private inline fun <T> runCancellableReadAction(project: Project, crossinline block: () -> T): T {
+        val app = ApplicationManager.getApplication()
+        if (app.isReadAccessAllowed || app.isDispatchThread) {
+            return ReadAction.compute<T, RuntimeException> { block() }
+        }
+        return ReadAction.nonBlocking<T> { block() }
+            .expireWith(project)
+            .executeSynchronously()
     }
 
     fun extractFromPsiFiles(
@@ -265,22 +305,123 @@ object UastGraphExtractor {
         psiFiles: List<PsiFile>,
         existingRules: List<BoundaryRule> = emptyList()
     ): ArcGraph {
-        return ReadAction.compute<ArcGraph, RuntimeException> {
-            val ktParsedFiles = psiFiles.filterIsInstance<KtFile>().mapNotNull { ktFile ->
+        val (ktParsedFiles, uastSnapshots) = ReadAction.compute<Pair<List<Pair<JvmParsedFileAst, String?>>, List<UastFileSnapshot>>, RuntimeException> {
+            val kt = psiFiles.filterIsInstance<KtFile>().mapNotNull { ktFile ->
                 runPsiSafely { KtPsiFileExtractor.parseKtFile(ktFile) to ktFile.virtualFile?.path }.getOrNull()
             }
-            val uFiles = psiFiles.mapNotNull { runPsiSafely { it.toUElement(UFile::class.java) }.getOrNull() }
-            extractFromUFiles(projectName, uFiles, existingRules, ktParsedFiles = ktParsedFiles)
+            val ktPaths = kt.mapNotNull { it.second }.toSet()
+            val snapshots = psiFiles
+                .filterNot { it is KtFile && it.virtualFile?.path in ktPaths }
+                .mapNotNull { psi ->
+                    runPsiSafely { psi.toUElement(UFile::class.java) }.getOrNull()?.let { uFile ->
+                        snapshotUFile(uFile, psi.virtualFile?.path)
+                    }
+                }
+            kt to snapshots
         }
+        return assembleFromSnapshots(projectName, uastSnapshots, existingRules, ktParsedFiles = ktParsedFiles)
     }
 
-    private fun extractFromUFiles(
+    private data class UastFileSnapshot(
+        val pkgName: String,
+        val explicitImports: Map<String, String>,
+        val wildcardImports: List<String>,
+        val dtoFieldsBySimpleName: Map<String, Map<String, String>>,
+        val superNamesBySimpleName: List<Pair<String, List<String>>>,
+        val nodesById: Map<String, ArcNode>,
+        val rawDependencies: List<Triple<String, String, String>>,
+        val classFqNames: List<String>,
+        val candidateRequestDtosByNodeId: Map<String, Map<String, List<String>>> = emptyMap()
+    )
+
+    private fun snapshotUFile(uFile: UFile, fallbackFilePath: String?): UastFileSnapshot {
+        val pkgName = runPsiSafely { uFile.packageName }.getOrDefault("")
+        val uClasses = collectAllUClasses(runPsiSafely { uFile.classes }.getOrDefault(emptyList()))
+        val dtoFields = linkedMapOf<String, Map<String, String>>()
+        val superNamesList = mutableListOf<Pair<String, List<String>>>()
+
+        for (uClass in uClasses) {
+            if (!uClass.isValid) continue
+            val simpleName = uClass.name ?: continue
+            val fields = linkedMapOf<String, String>()
+            for (f in uClass.fields) {
+                if (f.isStatic) continue
+                val wireName = SpringHiltSemanticEnricher.resolveUastSerializedFieldName(f.uAnnotations, f.name)
+                fields[wireName] = AstTypeUnwrapper.unwrapFieldWireTypeString(f.type.presentableText)
+            }
+            for (ctor in uClass.methods.filter { it.isConstructor }) {
+                for (p in ctor.uastParameters) {
+                    val wireName = SpringHiltSemanticEnricher.resolveUastSerializedFieldName(p.uAnnotations, p.name)
+                    fields.putIfAbsent(wireName, AstTypeUnwrapper.unwrapFieldWireTypeString(p.type.presentableText))
+                }
+            }
+            if (fields.isNotEmpty()) {
+                dtoFields.putIfAbsent(simpleName, fields)
+            }
+            val superNames = uClass.uastSuperTypes.mapNotNull { superRef ->
+                superRef.type.canonicalText.substringBefore('<').substringAfterLast('.').takeIf { it.isNotEmpty() && it != "Object" }
+            }
+            if (superNames.isNotEmpty()) {
+                superNamesList.add(simpleName to superNames)
+            }
+        }
+
+        val uExplicitMap = linkedMapOf<String, String>()
+        val uWildcards = mutableListOf<String>()
+        val importedFqNames = runPsiSafely { uFile.imports }.getOrDefault(emptyList()).flatMap { uImp ->
+            val ref = uImp.importReference?.asRenderString()?.removeSuffix(".*") ?: return@flatMap emptyList()
+            if (uImp.isOnDemand) {
+                uWildcards.add(ref)
+                listOf(ref, "$ref.*")
+            } else {
+                uExplicitMap[ref.substringAfterLast('.')] = ref
+                listOf(ref)
+            }
+        }
+
+        val localNodes = linkedMapOf<String, ArcNode>()
+        val localDeps = mutableListOf<Triple<String, String, String>>()
+        val classFqNames = mutableListOf<String>()
+        val candidateReqDtosByNodeId = linkedMapOf<String, Map<String, List<String>>>()
+        for (uClass in uClasses) {
+            if (!uClass.isValid) continue
+            val fq = uClass.qualifiedName
+            if (fq != null) classFqNames.add(fq)
+            val perClassCandidates = linkedMapOf<String, List<String>>()
+            UastClassExtractor.processUClass(
+                uClass = uClass,
+                parentPackage = pkgName.ifEmpty { null },
+                fileImports = if (uClasses.size == 1) importedFqNames else emptyList(),
+                dtoFieldsBySimpleName = emptyMap(),
+                nodesById = localNodes,
+                rawDependencies = localDeps,
+                fallbackFilePath = fallbackFilePath,
+                candidateRequestDtosOut = perClassCandidates
+            )
+            if (fq != null && perClassCandidates.isNotEmpty()) {
+                candidateReqDtosByNodeId[fq] = perClassCandidates
+            }
+        }
+
+        return UastFileSnapshot(
+            pkgName = pkgName,
+            explicitImports = uExplicitMap,
+            wildcardImports = uWildcards,
+            dtoFieldsBySimpleName = dtoFields,
+            superNamesBySimpleName = superNamesList,
+            nodesById = localNodes,
+            rawDependencies = localDeps,
+            classFqNames = classFqNames,
+            candidateRequestDtosByNodeId = candidateReqDtosByNodeId
+        )
+    }
+
+    private fun assembleFromSnapshots(
         projectName: String,
-        uFiles: List<UFile>,
+        uastSnapshots: List<UastFileSnapshot>,
         existingRules: List<BoundaryRule>,
         supplementalNodes: List<ArcNode> = emptyList(),
         supplementalEdges: List<ArcEdge> = emptyList(),
-        fallbackPathByUFile: Map<UFile, String> = emptyMap(),
         ktParsedFiles: List<Pair<JvmParsedFileAst, String?>> = emptyList(),
         specCoordsById: Map<String, Pair<Double, Double>> = emptyMap(),
         openApiOperations: Map<String, Pair<String, String>> = emptyMap(),
@@ -302,26 +443,9 @@ object UastGraphExtractor {
                 }
             }
         }
-        for (uFile in uFiles) {
-            val uClasses = collectAllUClasses(runPsiSafely { uFile.classes }.getOrDefault(emptyList()))
-            for (uClass in uClasses) {
-                val simpleName = uClass.name ?: continue
-                if (simpleName in dtoFieldsBySimpleName) continue
-                val fields = linkedMapOf<String, String>()
-                for (f in uClass.fields) {
-                    if (f.isStatic) continue
-                    val wireName = SpringHiltSemanticEnricher.resolveUastSerializedFieldName(f.uAnnotations, f.name)
-                    fields[wireName] = AstTypeUnwrapper.unwrapFieldWireTypeString(f.type.presentableText)
-                }
-                for (ctor in uClass.methods.filter { it.isConstructor }) {
-                    for (p in ctor.uastParameters) {
-                        val wireName = SpringHiltSemanticEnricher.resolveUastSerializedFieldName(p.uAnnotations, p.name)
-                        fields.putIfAbsent(wireName, AstTypeUnwrapper.unwrapFieldWireTypeString(p.type.presentableText))
-                    }
-                }
-                if (fields.isNotEmpty()) {
-                    dtoFieldsBySimpleName[simpleName] = fields
-                }
+        for (snapshot in uastSnapshots) {
+            for ((simpleName, fields) in snapshot.dtoFieldsBySimpleName) {
+                dtoFieldsBySimpleName.putIfAbsent(simpleName, fields)
             }
         }
 
@@ -350,28 +474,21 @@ object UastGraphExtractor {
                     }
                 }
             }
-            for (uFile in uFiles) {
-                val uClasses = runPsiSafely { uFile.classes }.getOrNull().orEmpty()
-                for (uClass in uClasses) {
-                    val simpleName = uClass.name ?: continue
-                    val superNames = uClass.uastSuperTypes.mapNotNull { superRef ->
-                        superRef.type.canonicalText.substringBefore('<').substringAfterLast('.').takeIf { it.isNotEmpty() && it != "Object" }
+            for (snapshot in uastSnapshots) {
+                for ((simpleName, superNames) in snapshot.superNamesBySimpleName) {
+                    val inherited = linkedMapOf<String, String>()
+                    for (superName in superNames) {
+                        dtoFieldsBySimpleName[superName]?.let { inherited.putAll(it) }
                     }
-                    if (superNames.isNotEmpty()) {
-                        val inherited = linkedMapOf<String, String>()
-                        for (superName in superNames) {
-                            dtoFieldsBySimpleName[superName]?.let { inherited.putAll(it) }
+                    if (inherited.isNotEmpty()) {
+                        val existing = dtoFieldsBySimpleName[simpleName].orEmpty()
+                        val merged = linkedMapOf<String, String>().apply {
+                            putAll(inherited)
+                            putAll(existing)
                         }
-                        if (inherited.isNotEmpty()) {
-                            val existing = dtoFieldsBySimpleName[simpleName].orEmpty()
-                            val merged = linkedMapOf<String, String>().apply {
-                                putAll(inherited)
-                                putAll(existing)
-                            }
-                            if (merged != existing) {
-                                dtoFieldsBySimpleName[simpleName] = merged
-                                changed = true
-                            }
+                        if (merged != existing) {
+                            dtoFieldsBySimpleName[simpleName] = merged
+                            changed = true
                         }
                     }
                 }
@@ -464,10 +581,9 @@ object UastGraphExtractor {
             }
         }
 
-        for (uFile in uFiles) {
-            val pkgName = runPsiSafely { uFile.packageName }.getOrDefault("")
-            val uClasses = collectAllUClasses(runPsiSafely { uFile.classes }.getOrDefault(emptyList()))
-            if (pkgName.isNotEmpty() && uClasses.isNotEmpty() && pkgName !in nodesById) {
+        for (snapshot in uastSnapshots) {
+            val pkgName = snapshot.pkgName
+            if (pkgName.isNotEmpty() && snapshot.classFqNames.isNotEmpty() && pkgName !in nodesById) {
                 nodesById[pkgName] = ArcNode(
                     id = pkgName,
                     label = pkgName.substringAfterLast('.'),
@@ -475,35 +591,33 @@ object UastGraphExtractor {
                     kind = NodeKind.PACKAGE
                 )
             }
-
-            val uExplicitMap = linkedMapOf<String, String>()
-            val uWildcards = mutableListOf<String>()
-            val importedFqNames = runPsiSafely { uFile.imports }.getOrDefault(emptyList()).flatMap { uImp ->
-                val ref = uImp.importReference?.asRenderString()?.removeSuffix(".*") ?: return@flatMap emptyList()
-                if (uImp.isOnDemand) {
-                    uWildcards.add(ref)
-                    listOf(ref, "$ref.*")
-                } else {
-                    uExplicitMap[ref.substringAfterLast('.')] = ref
-                    listOf(ref)
+            for (fq in snapshot.classFqNames) {
+                explicitImportsBySrcId.putIfAbsent(fq, snapshot.explicitImports)
+                wildcardImportsBySrcId.putIfAbsent(fq, snapshot.wildcardImports)
+            }
+            for ((id, node) in snapshot.nodesById) {
+                if (id !in nodesById) {
+                    val candidatesForNode = snapshot.candidateRequestDtosByNodeId[id].orEmpty()
+                    val enrichedContracts = if (node.contracts.isEmpty()) {
+                        node.contracts
+                    } else {
+                        node.contracts.map { c ->
+                            val respFields = if (c.dtoFields.isEmpty() && c.responseDto != null) {
+                                dtoFieldsBySimpleName[c.responseDto].orEmpty()
+                            } else c.dtoFields
+                            val effectiveReqDto = c.requestDto ?: candidatesForNode["${c.methodOrAction} ${c.pathOrTopic}"]
+                                ?.firstOrNull { it in dtoFieldsBySimpleName }
+                            val reqFields = if (c.requestDtoFields.isEmpty() && effectiveReqDto != null) {
+                                dtoFieldsBySimpleName[effectiveReqDto].orEmpty()
+                            } else c.requestDtoFields
+                            if (respFields == c.dtoFields && effectiveReqDto == c.requestDto && reqFields == c.requestDtoFields) c
+                            else c.copy(requestDto = effectiveReqDto, dtoFields = respFields, requestDtoFields = reqFields)
+                        }
+                    }
+                    nodesById[id] = if (enrichedContracts === node.contracts) node else node.copy(contracts = enrichedContracts)
                 }
             }
-
-            for (uClass in uClasses) {
-                uClass.qualifiedName?.let { fq ->
-                    explicitImportsBySrcId.putIfAbsent(fq, uExplicitMap)
-                    wildcardImportsBySrcId.putIfAbsent(fq, uWildcards)
-                }
-                processUClass(
-                    uClass = uClass,
-                    parentPackage = pkgName.ifEmpty { null },
-                    fileImports = if (uClasses.size == 1) importedFqNames else emptyList(),
-                    dtoFieldsBySimpleName = dtoFieldsBySimpleName,
-                    nodesById = nodesById,
-                    rawDependencies = rawDependencies,
-                    fallbackFilePath = fallbackPathByUFile[uFile]
-                )
-            }
+            rawDependencies.addAll(snapshot.rawDependencies)
         }
 
         for (suppNode in supplementalNodes) {

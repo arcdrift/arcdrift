@@ -404,6 +404,23 @@ describe('ArcDrift Webview Canvas Model & Layout', () => {
 
     expect(selectInitialZoomLevel(largeGraph)).toBe('L2_CONTAINER');
 
+    // Even when L2 itself has > 250 containers, never fall back to L1_SYSTEM (not in SpecToolbar)
+    const hugeL2 = {
+      ...DEMO_FALLBACK_GRAPH,
+      nodes: Array.from({ length: 300 }, (_, idx) => ({
+        id: `com.acme.pkg${idx}`,
+        label: `pkg${idx}`,
+        c4Level: 'L2_CONTAINER' as const,
+        kind: 'PACKAGE' as const,
+        stereotypes: [],
+        members: [],
+        contracts: [],
+        diffStatus: 'UNCHANGED' as const
+      })),
+      edges: []
+    };
+    expect(selectInitialZoomLevel(hugeL2)).toBe('L2_CONTAINER');
+
     const bounded = capGraphForCanvas(largeGraph, 50, 80);
     expect(bounded.graph.nodes).toHaveLength(50);
     expect(bounded.graph.edges.length).toBeLessThanOrEqual(80);

@@ -2,6 +2,7 @@ package dev.arcdrift.intellij.ui
 
 import com.intellij.ide.projectView.ProjectView
 import com.intellij.openapi.application.ApplicationManager
+import com.intellij.openapi.application.ModalityState
 import com.intellij.openapi.command.WriteCommandAction
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
@@ -161,7 +162,7 @@ internal object IdeSourceNavigator {
         if (app.isDispatchThread) {
             action.run()
         } else {
-            app.invokeAndWait(action)
+            app.invokeAndWait(action, ModalityState.any())
         }
     }
 
@@ -179,24 +180,34 @@ internal object IdeSourceNavigator {
     fun syncDiskFilesIntoOpenDocuments(project: Project, touchedPaths: List<String>) {
         val base = project.basePath ?: return
         val baseDir = File(base)
+        // Perform disk I/O off-EDT before dispatching document updates to EDT
+        val resolvedEntries = touchedPaths.mapNotNull { rel ->
+            runCatching {
+                val rawCandidate = File(rel).let { if (it.isAbsolute) it else File(baseDir, rel) }
+                val ioFile = resolvePathInsideBaseDir(base, rawCandidate) ?: return@runCatching null
+                val diskText = if (ioFile.exists() && ioFile.isFile) {
+                    ioFile.readText(Charsets.UTF_8).replace("\r\n", "\n").replace('\r', '\n')
+                } else {
+                    null
+                }
+                ioFile to diskText
+            }.getOrNull()
+        }
+        if (resolvedEntries.isEmpty()) return
         runCatching {
             runOnEdtAndWait {
                 if (project.isDisposed) return@runOnEdtAndWait
                 val lfs = LocalFileSystem.getInstance()
                 val fdm = FileDocumentManager.getInstance()
                 val pdm = PsiDocumentManager.getInstance(project)
-                for (rel in touchedPaths) {
+                for ((ioFile, diskText) in resolvedEntries) {
                     runCatching {
-                        val rawCandidate = File(rel).let { if (it.isAbsolute) it else File(baseDir, rel) }
-                        val ioFile = resolvePathInsideBaseDir(base, rawCandidate) ?: return@runCatching
-                        if (!ioFile.exists()) {
+                        if (diskText == null) {
                             ioFile.parentFile?.takeIf { it.exists() }?.let { parentDir ->
                                 lfs.refreshIoFiles(listOf(parentDir), true, false, null)
                             }
                             return@runCatching
                         }
-                        if (!ioFile.isFile) return@runCatching
-                        val diskText = ioFile.readText(Charsets.UTF_8).replace("\r\n", "\n").replace('\r', '\n')
                         val vf = lfs.refreshAndFindFileByIoFile(ioFile) ?: return@runCatching
                         VfsUtil.markDirtyAndRefresh(false, false, false, vf)
                         val doc = fdm.getCachedDocument(vf)

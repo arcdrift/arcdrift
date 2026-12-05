@@ -1,5 +1,6 @@
 package dev.arcdrift.intellij.ui
 
+import com.intellij.ide.BrowserUtil
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.fileEditor.FileDocumentManager
@@ -32,6 +33,8 @@ import org.cef.handler.CefResourceRequestHandlerAdapter
 import org.cef.misc.BoolRef
 import org.cef.network.CefRequest
 import java.awt.BorderLayout
+import java.awt.event.ComponentAdapter
+import java.awt.event.ComponentEvent
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -56,6 +59,8 @@ class JcefCanvasPanel(
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
+
+    private val listenersRegistered = AtomicBoolean(false)
 
     @Volatile
     private var browser: JBCefBrowser? = null
@@ -154,7 +159,9 @@ class JcefCanvasPanel(
     }
 
     private fun initJcefBrowser() {
-        val cefBrowser = JBCefBrowser.createBuilder().build()
+        val cefBrowser = JBCefBrowser.createBuilder()
+            .setOffScreenRendering(false)
+            .build()
         browser = cefBrowser
         Disposer.register(this, cefBrowser)
 
@@ -167,8 +174,29 @@ class JcefCanvasPanel(
             null
         }
 
+        val loopbackUrl = WebviewLoopbackServer.ensureStarted()
+        val expectedLoopbackPrefix = loopbackUrl?.substringBeforeLast('/')?.plus("/")
+
         cefBrowser.jbCefClient.addRequestHandler(
             object : CefRequestHandlerAdapter() {
+                override fun onBeforeBrowse(
+                    browser: CefBrowser?,
+                    frame: CefFrame?,
+                    request: CefRequest?,
+                    user_gesture: Boolean,
+                    is_redirect: Boolean
+                ): Boolean {
+                    if (frame != null && !frame.isMain) return false
+                    val url = request?.url ?: return true
+                    if (isTrustedCanvasUrl(url, expectedLoopbackPrefix)) {
+                        return false
+                    }
+                    if (url.startsWith("https://", ignoreCase = true) || url.startsWith("http://", ignoreCase = true)) {
+                        BrowserUtil.browse(url)
+                    }
+                    return true
+                }
+
                 override fun getResourceRequestHandler(
                     browser: CefBrowser?,
                     frame: CefFrame?,
@@ -196,6 +224,8 @@ class JcefCanvasPanel(
             object : CefLoadHandlerAdapter() {
                 override fun onLoadEnd(browser: CefBrowser?, frame: CefFrame?, httpStatusCode: Int) {
                     if (frame != null && !frame.isMain) return
+                    val loadedUrl = frame?.url ?: browser?.url
+                    if (!isTrustedCanvasUrl(loadedUrl, expectedLoopbackPrefix)) return
                     val injectScript = """
                         window.__arcdriftPostMessage = function(payloadStr) {
                             ${query.inject("payloadStr")}
@@ -217,12 +247,28 @@ class JcefCanvasPanel(
             cefBrowser.cefBrowser
         )
 
-        ArcDriftProjectService.getInstance(project).addGraphListener(this) {
-            pushGraphToWebview()
+        if (listenersRegistered.compareAndSet(false, true)) {
+            ArcDriftProjectService.getInstance(project).addGraphListener(this) {
+                pushGraphToWebview()
+            }
+            addComponentListener(object : ComponentAdapter() {
+                override fun componentResized(e: ComponentEvent?) {
+                    browser?.component?.let {
+                        it.revalidate()
+                        it.repaint()
+                    }
+                }
+
+                override fun componentShown(e: ComponentEvent?) {
+                    browser?.component?.let {
+                        it.revalidate()
+                        it.repaint()
+                    }
+                }
+            })
         }
 
         add(cefBrowser.component, BorderLayout.CENTER)
-        val loopbackUrl = WebviewLoopbackServer.ensureStarted()
         cefBrowser.loadURL(loopbackUrl ?: "$ORIGIN_PREFIX/index.html")
     }
 
@@ -231,6 +277,12 @@ class JcefCanvasPanel(
         val currentGraph = service.currentGraph
         if (currentGraph.nodes.isEmpty() && !service.hasCompletedInitialScan.get()) {
             service.scheduleRefreshProjectGraph(0)
+            sendEnvelopeToWebview(
+                buildJsonObject {
+                    put("type", "SCAN_IN_PROGRESS")
+                    put("projectName", project.name)
+                }
+            )
             return
         }
         val envelope = buildJsonObject {
@@ -368,9 +420,36 @@ class JcefCanvasPanel(
         }
     }
 
+    internal fun isTrustedCanvasUrl(url: String?, loopbackPrefix: String? = null): Boolean {
+        if (url.isNullOrBlank()) return false
+        if (url == "about:blank") return true
+        if (url == ORIGIN_PREFIX || url.startsWith("$ORIGIN_PREFIX/")) return true
+        if (loopbackPrefix != null && url.startsWith(loopbackPrefix)) return true
+        val activeLoopbackPrefix = WebviewLoopbackServer.ensureStarted()?.substringBeforeLast('/')?.plus("/")
+        return activeLoopbackPrefix != null && url.startsWith(activeLoopbackPrefix)
+    }
+
+    internal fun isValidAgentBaseUrl(rawUrl: String): Boolean {
+        val uri = runCatching { java.net.URI(rawUrl.trim()) }.getOrNull() ?: return false
+        return (uri.scheme.equals("http", ignoreCase = true) || uri.scheme.equals("https", ignoreCase = true)) &&
+            !uri.host.isNullOrBlank() &&
+            uri.rawUserInfo == null
+    }
+
     private fun handleFetchAgentModels(obj: JsonObject, service: ArcDriftProjectService) {
         val explicitBaseUrl = obj["baseUrl"].asPrimitiveOrNull()?.contentOrNull
         val explicitApiKey = obj["apiKey"].asPrimitiveOrNull()?.contentOrNull?.takeIf { it.isNotBlank() }
+        if (!explicitBaseUrl.isNullOrBlank() && !isValidAgentBaseUrl(explicitBaseUrl)) {
+            sendEnvelopeToWebview(
+                buildJsonObject {
+                    put("type", "AGENT_MODELS_LOADED")
+                    put("baseUrl", explicitBaseUrl)
+                    putJsonArray("models") {}
+                    put("error", "Invalid agent base URL: must be http(s):// with a host and no embedded credentials.")
+                }
+            )
+            return
+        }
         ApplicationManager.getApplication().executeOnPooledThread {
             if (project.isDisposed) return@executeOnPooledThread
             val resolved = AgentSettingsStore.resolveForRequest(
@@ -399,6 +478,21 @@ class JcefCanvasPanel(
         val explicitMaxTurns = obj["maxTurns"].asPrimitiveOrNull()?.intOrNull
         val specPrompt = obj["specPrompt"].asPrimitiveOrNull()?.contentOrNull
             ?: "Resolve all architectural violations and verify compliance."
+        if (!explicitBaseUrl.isNullOrBlank() && !isValidAgentBaseUrl(explicitBaseUrl)) {
+            sendEnvelopeToWebview(
+                buildJsonObject {
+                    put("type", "AGENT_STEP")
+                    putJsonObject("step") {
+                        put("id", "step-invalid-url-${System.currentTimeMillis()}")
+                        put("type", "error")
+                        put("title", "Invalid Agent Base URL")
+                        put("detail", "Agent base URL must use http:// or https:// with a host and no embedded credentials.")
+                        put("done", true)
+                    }
+                }
+            )
+            return
+        }
 
         currentAgentCancelFlag.set(true)
         val cancelFlag = AtomicBoolean(false)
@@ -500,16 +594,20 @@ class JcefCanvasPanel(
     }
 
     private fun sendEnvelopeToWebview(envelope: JsonObject) {
+        if (project.isDisposed) return
         val script = formatEnvelopeScript(envelope)
         val b = browser?.cefBrowser ?: return
+        if (!isTrustedCanvasUrl(b.url)) return
         b.executeJavaScript(
             script,
             b.url,
             0
         )
         ApplicationManager.getApplication().invokeLater {
-            browser?.component?.repaint()
-            repaint()
+            if (!project.isDisposed) {
+                browser?.component?.repaint()
+                repaint()
+            }
         }
     }
 

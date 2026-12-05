@@ -47,7 +47,7 @@ class ArcBoundaryInspection : LocalInspectionTool() {
         val project = holder.project
         val service = ArcDriftProjectService.getInstance(project)
         if (service.currentGraph.nodes.isEmpty() && service.currentGraph.rules.isEmpty()) {
-            service.scheduleRefreshProjectGraph(50)
+            service.scheduleRefreshIfIdle(50)
         }
         val graph = service.currentGraph
         val rules = graph.rules
@@ -190,15 +190,27 @@ class ArcBoundaryInspection : LocalInspectionTool() {
                     return
                 }
 
-                val uImport = runPsiSafely { element.toUElement(UImportStatement::class.java) }.getOrNull()
-                if (uImport != null && uImport.sourcePsi == element) {
-                    val rawImportedFq = uImport.importReference?.asRenderString() ?: return
-                    val importedFq = if (uImport.isOnDemand && !rawImportedFq.endsWith(".*")) {
-                        "$rawImportedFq.*"
-                    } else {
-                        rawImportedFq
+                if (element is com.intellij.psi.PsiImportStatementBase) {
+                    val uImport = runPsiSafely { element.toUElement(UImportStatement::class.java) }.getOrNull()
+                    if (uImport != null && uImport.sourcePsi == element) {
+                        val rawImportedFq = uImport.importReference?.asRenderString() ?: return
+                        val importedFq = if (uImport.isOnDemand && !rawImportedFq.endsWith(".*")) {
+                            "$rawImportedFq.*"
+                        } else {
+                            rawImportedFq
+                        }
+                        checkAndReportViolation(element, primaryClass, importedFq, EdgeKind.DEPENDS_ON)
                     }
-                    checkAndReportViolation(element, primaryClass, importedFq, EdgeKind.DEPENDS_ON)
+                    return
+                }
+
+                if (element is org.jetbrains.kotlin.psi.KtDeclaration ||
+                    element is org.jetbrains.kotlin.psi.KtImportList ||
+                    element is org.jetbrains.kotlin.psi.KtPackageDirective ||
+                    element is PsiClass ||
+                    element is com.intellij.psi.PsiImportList ||
+                    element is com.intellij.psi.PsiPackageStatement
+                ) {
                     return
                 }
 

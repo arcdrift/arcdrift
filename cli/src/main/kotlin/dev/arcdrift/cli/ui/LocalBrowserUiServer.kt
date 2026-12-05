@@ -516,7 +516,7 @@ class LocalBrowserUiServer(
 
     private fun rejectDisallowedHost(exchange: HttpExchange): Boolean {
         val hostHeader = exchange.requestHeaders.getFirst("Host")
-        if (hostHeader != null && !isAllowedHost(hostHeader, actualPort)) {
+        if (hostHeader == null || !isAllowedHost(hostHeader, actualPort)) {
             sendJson(
                 exchange,
                 403,

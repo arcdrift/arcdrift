@@ -1,5 +1,5 @@
 import React from 'react';
-import { Handle, NodeProps, Position } from '@xyflow/react';
+import { Handle, NodeProps, NodeResizer, Position } from '@xyflow/react';
 import { ArcNode } from '../types/bridge';
 import { diffStatusBadgeColor, pluralize } from '../bridge/ideBridge';
 
@@ -12,7 +12,7 @@ export interface C4NodeData extends Record<string, unknown> {
 const MONO_FONT =
   "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace";
 
-export const C4NodeCard: React.FC<NodeProps> = ({ data }) => {
+export const C4NodeCard: React.FC<NodeProps> = ({ data, selected }) => {
   const payload = data as unknown as C4NodeData;
   const { arcNode, onNavigateToSource, onExtractInterface } = payload;
   const badge = diffStatusBadgeColor(arcNode.diffStatus);
@@ -47,8 +47,14 @@ export const C4NodeCard: React.FC<NodeProps> = ({ data }) => {
         onNavigateToSource?.(arcNode);
       }}
       style={{
-        width: 300,
+        display: 'flex',
+        flexDirection: 'column',
+        width: '100%',
+        minWidth: 240,
+        height: '100%',
         minHeight: 124,
+        boxSizing: 'border-box',
+        overflow: 'hidden',
         borderRadius: 8,
         border: isGhost
           ? '1.5px dashed #71717a'
@@ -65,6 +71,19 @@ export const C4NodeCard: React.FC<NodeProps> = ({ data }) => {
         cursor: 'pointer'
       }}
     >
+      <NodeResizer
+        isVisible={Boolean(selected)}
+        minWidth={240}
+        minHeight={124}
+        lineStyle={{ borderColor: '#3b82f6' }}
+        handleStyle={{
+          width: 8,
+          height: 8,
+          borderRadius: 2,
+          backgroundColor: '#3b82f6',
+          borderColor: '#18181b'
+        }}
+      />
       <Handle
         type="target"
         position={Position.Top}
@@ -129,9 +148,9 @@ export const C4NodeCard: React.FC<NodeProps> = ({ data }) => {
             color: '#a1a1aa',
             fontFamily: MONO_FONT,
             marginBottom: 8,
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap'
+            lineHeight: 1.35,
+            whiteSpace: 'normal',
+            overflowWrap: 'anywhere'
           }}
           title={[arcNode.parentId, ...arcNode.stereotypes].filter(Boolean).join(' · ')}
         >
@@ -175,9 +194,9 @@ export const C4NodeCard: React.FC<NodeProps> = ({ data }) => {
                 color: '#d4d4d8',
                 padding: '4px 8px',
                 borderRadius: 5,
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap'
+                lineHeight: 1.35,
+                whiteSpace: 'normal',
+                overflowWrap: 'anywhere'
               }}
               title={`${c.methodOrAction} ${c.pathOrTopic}`}
             >
@@ -205,9 +224,9 @@ export const C4NodeCard: React.FC<NodeProps> = ({ data }) => {
             borderTop: '1px solid #27272a',
             paddingTop: 6,
             marginBottom: 8,
-            overflow: 'hidden',
-            textOverflow: 'ellipsis',
-            whiteSpace: 'nowrap'
+            lineHeight: 1.35,
+            whiteSpace: 'normal',
+            overflowWrap: 'anywhere'
           }}
           title={formattedMemberText}
         >

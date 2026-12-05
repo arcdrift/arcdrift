@@ -22,13 +22,47 @@ class StdioMcpTransport(
         val writer = BufferedWriter(OutputStreamWriter(output, Charsets.UTF_8))
 
         while (true) {
-            val line = reader.readLine() ?: break
-            val responseJson = server.handleJsonRpcLine(line)
+            val (line, tooLong) = readBoundedLine(reader) ?: break
+            val responseJson = if (tooLong) {
+                """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Request line exceeded maximum allowed length ($MAX_LINE_CHARS chars)."}}"""
+            } else {
+                server.handleJsonRpcLine(line)
+            }
             if (responseJson != null) {
                 writer.write(responseJson)
                 writer.write("\n")
                 writer.flush()
             }
         }
+    }
+
+    private fun readBoundedLine(reader: BufferedReader): Pair<String, Boolean>? {
+        val sb = StringBuilder()
+        var tooLong = false
+        while (true) {
+            val chInt = reader.read()
+            if (chInt < 0) {
+                return if (sb.isEmpty() && !tooLong) null else (sb.toString() to tooLong)
+            }
+            val ch = chInt.toChar()
+            if (ch == '\n') {
+                if (sb.isNotEmpty() && sb[sb.length - 1] == '\r') {
+                    sb.setLength(sb.length - 1)
+                }
+                return sb.toString() to tooLong
+            }
+            if (!tooLong) {
+                if (sb.length >= MAX_LINE_CHARS) {
+                    tooLong = true
+                    sb.setLength(0)
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_LINE_CHARS = 8 * 1024 * 1024
     }
 }

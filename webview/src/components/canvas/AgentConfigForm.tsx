@@ -44,7 +44,12 @@ export const AgentConfigForm: React.FC<AgentConfigFormProps> = ({
   onChangeMaxTurns,
   onChangePromptText,
   onFetchModels
-}) => (
+}) => {
+  const [turnsDraft, setTurnsDraft] = React.useState<string>(String(maxTurns));
+  React.useEffect(() => {
+    setTurnsDraft(String(maxTurns));
+  }, [maxTurns]);
+  return (
   <div
     style={{
       padding: '12px 14px',
@@ -136,11 +141,20 @@ export const AgentConfigForm: React.FC<AgentConfigFormProps> = ({
           type="number"
           min={1}
           max={100}
-          value={maxTurns}
+          value={turnsDraft}
           onChange={(e) => {
-            const parsed = parseInt(e.target.value, 10);
-            const v = Number.isFinite(parsed) && parsed >= 1 ? Math.min(100, parsed) : 1;
-            onChangeMaxTurns(v);
+            const raw = e.target.value;
+            setTurnsDraft(raw);
+            const parsed = parseInt(raw, 10);
+            if (Number.isFinite(parsed) && parsed >= 1) {
+              onChangeMaxTurns(Math.min(100, parsed));
+            }
+          }}
+          onBlur={() => {
+            const parsed = parseInt(turnsDraft, 10);
+            const sanitized = Number.isFinite(parsed) && parsed >= 1 ? Math.min(100, parsed) : 1;
+            setTurnsDraft(String(sanitized));
+            onChangeMaxTurns(sanitized);
           }}
           style={inputStyle}
         />
@@ -182,4 +196,5 @@ export const AgentConfigForm: React.FC<AgentConfigFormProps> = ({
       />
     </div>
   </div>
-);
+  );
+};

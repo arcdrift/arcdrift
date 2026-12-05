@@ -52,8 +52,8 @@ object TarjanCycleDetector {
 
         for (component in sccs.sortedBy { it.firstOrNull() ?: "" }) {
             val componentSet = component.toSet()
-            val internalEdges = structuralEdges.filter {
-                it.sourceId in componentSet && it.targetId in componentSet
+            val internalEdges = component.flatMap { nodeId ->
+                adjacency[nodeId].orEmpty().filter { it.targetId in componentSet }
             }
             val isSelfLoop = component.size == 1 && internalEdges.any { it.sourceId == it.targetId }
             if (component.size > 1 || isSelfLoop) {
@@ -92,38 +92,60 @@ object TarjanCycleDetector {
         val stack = ArrayDeque<String>()
         val sccs = mutableListOf<List<String>>()
 
-        fun strongConnect(nodeId: String) {
-            indices[nodeId] = index
-            lowlink[nodeId] = index
+        data class TarjanFrame(
+            val nodeId: String,
+            val edges: List<ArcEdge>,
+            var edgeIdx: Int = 0
+        )
+
+        fun strongConnectIterative(startNodeId: String) {
+            val callStack = ArrayDeque<TarjanFrame>()
+            indices[startNodeId] = index
+            lowlink[startNodeId] = index
             index++
-            stack.addLast(nodeId)
-            onStack.add(nodeId)
+            stack.addLast(startNodeId)
+            onStack.add(startNodeId)
+            callStack.addLast(TarjanFrame(startNodeId, adjacency[startNodeId].orEmpty()))
 
-            for (edge in adjacency[nodeId].orEmpty()) {
-                val neighbor = edge.targetId
-                if (neighbor !in indices) {
-                    strongConnect(neighbor)
-                    lowlink[nodeId] = minOf(lowlink.getValue(nodeId), lowlink.getValue(neighbor))
-                } else if (neighbor in onStack) {
-                    lowlink[nodeId] = minOf(lowlink.getValue(nodeId), indices.getValue(neighbor))
+            while (callStack.isNotEmpty()) {
+                val frame = callStack.last()
+                val nodeId = frame.nodeId
+                if (frame.edgeIdx < frame.edges.size) {
+                    val neighbor = frame.edges[frame.edgeIdx].targetId
+                    frame.edgeIdx++
+                    if (neighbor !in indices) {
+                        indices[neighbor] = index
+                        lowlink[neighbor] = index
+                        index++
+                        stack.addLast(neighbor)
+                        onStack.add(neighbor)
+                        callStack.addLast(TarjanFrame(neighbor, adjacency[neighbor].orEmpty()))
+                    } else if (neighbor in onStack) {
+                        lowlink[nodeId] = minOf(lowlink.getValue(nodeId), indices.getValue(neighbor))
+                    }
+                } else {
+                    callStack.removeLast()
+                    if (callStack.isNotEmpty()) {
+                        val parentId = callStack.last().nodeId
+                        lowlink[parentId] = minOf(lowlink.getValue(parentId), lowlink.getValue(nodeId))
+                    }
+                    if (lowlink[nodeId] == indices[nodeId]) {
+                        val component = mutableListOf<String>()
+                        while (true) {
+                            val w = stack.removeLast()
+                            onStack.remove(w)
+                            component.add(w)
+                            if (w == nodeId) break
+                        }
+                        sccs.add(component.sorted())
+                    }
                 }
-            }
-
-            if (lowlink[nodeId] == indices[nodeId]) {
-                val component = mutableListOf<String>()
-                while (true) {
-                    val w = stack.removeLast()
-                    onStack.remove(w)
-                    component.add(w)
-                    if (w == nodeId) break
-                }
-                sccs.add(component.sorted())
             }
         }
 
         for (nodeId in sortedNodeIds) {
             if (nodeId !in indices) {
-                strongConnect(nodeId)
+                strongConnectIterative(nodeId)
             }
         }
         return sccs
@@ -141,17 +163,22 @@ object TarjanCycleDetector {
             .groupBy({ it.sourceId }, { it.targetId })
             .mapValues { (_, targets) -> targets.distinct().sorted() }
 
-        // Try to find a Hamiltonian / longest simple cycle walk starting at `start`
+        // Try to find a Hamiltonian / longest simple cycle walk starting at `start` iteratively
         val visited = linkedSetOf(start)
-        fun dfsWalk(curr: String) {
-            for (next in adj[curr].orEmpty()) {
+        val dfsStack = ArrayDeque<Pair<String, Int>>()
+        dfsStack.addLast(start to 0)
+        while (dfsStack.isNotEmpty()) {
+            val (curr, idx) = dfsStack.removeLast()
+            val neighbors = adj[curr].orEmpty()
+            if (idx < neighbors.size) {
+                dfsStack.addLast(curr to idx + 1)
+                val next = neighbors[idx]
                 if (next !in visited) {
                     visited.add(next)
-                    dfsWalk(next)
+                    dfsStack.addLast(next to 0)
                 }
             }
         }
-        dfsWalk(start)
         for (rem in component) {
             visited.add(rem)
         }
@@ -170,6 +197,9 @@ object TarjanCycleDetector {
         }
         // Prefer an edge whose removal breaks the SCC into smaller components (no remaining multi-node cycle or fewer cyclic nodes)
         val nonSelfEdges = internalEdges.filter { it.sourceId != it.targetId }.ifEmpty { internalEdges }
+        if (component.size > 50 || nonSelfEdges.size > 200) {
+            return nonSelfEdges.minWithOrNull(edgeComparator)
+        }
         val ranked = nonSelfEdges.map { candidate ->
             val remaining = internalEdges.filter { it.id != candidate.id }
             val remAdj = remaining.groupBy { it.sourceId }
@@ -191,8 +221,11 @@ object TarjanCycleDetector {
     /**
      * Returns a copy of [graph] with `inCycle = true` marked on all edges participating in any active cycle.
      */
-    fun annotateGraphWithCycles(graph: ArcGraph): ArcGraph {
-        val cycles = findCycles(graph)
+    fun annotateGraphWithCycles(
+        graph: ArcGraph,
+        precomputedCycles: List<DependencyCycle>? = null
+    ): ArcGraph {
+        val cycles = precomputedCycles ?: findCycles(graph)
         val cycleEdgeIds = cycles.flatMap { c -> c.cycleEdges.map { it.id } }.toSet()
         if (cycleEdgeIds.isEmpty() && graph.edges.none { it.inCycle }) return graph
         return graph.copy(

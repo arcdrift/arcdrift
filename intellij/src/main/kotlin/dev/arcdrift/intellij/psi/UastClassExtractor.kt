@@ -26,13 +26,15 @@ internal object UastClassExtractor {
         dtoFieldsBySimpleName: Map<String, Map<String, String>>,
         nodesById: MutableMap<String, ArcNode>,
         rawDependencies: MutableList<Triple<String, String, String>>,
-        fallbackFilePath: String? = null
+        fallbackFilePath: String? = null,
+        candidateRequestDtosOut: MutableMap<String, List<String>>? = null
     ) {
+        if (!uClass.isValid) return
         val fqName = uClass.qualifiedName ?: return
         val label = uClass.name ?: fqName.substringAfterLast('.')
         val stereotypes = SpringHiltSemanticEnricher.extractSimpleStereotypes(uClass)
         val kind = SpringHiltSemanticEnricher.classifyNodeKind(uClass, stereotypes)
-        val contracts = SpringHiltSemanticEnricher.extractRestContracts(uClass, dtoFieldsBySimpleName)
+        val contracts = SpringHiltSemanticEnricher.extractRestContracts(uClass, dtoFieldsBySimpleName, candidateRequestDtosOut)
 
         val members = mutableListOf<MemberSignature>()
         for (field in uClass.fields) {

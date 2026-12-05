@@ -40,9 +40,9 @@ inputs:
     required: false
     default: "true"
   arc-version:
-    description: "ArcDrift release tag to download (e.g. v0.1.0), or 'local' to build the CLI from the action's own source checkout."
+    description: "ArcDrift release tag to download (e.g. v0.1.1), or 'local' to build the CLI from the action's own source checkout."
     required: false
-    default: "v0.1.0"
+    default: "v0.1.1"
   release-repository:
     description: "GitHub '<owner>/<repo>' hosting ArcDrift release assets. Defaults to the repository this action is referenced from."
     required: false

@@ -26,7 +26,7 @@ jobs:
       security-events: write
     steps:
       - uses: actions/checkout@v4
-      - uses: arcdrift/arcdrift@v0.1.0
+      - uses: arcdrift/arcdrift@v0.1.1
         with:
           format: sarif
           output: arcdrift.sarif
@@ -41,7 +41,7 @@ jobs:
 Download `arc-standalone-<version>-<os>-<arch>.tar.gz` for Linux / macOS (x86_64 & arm64) from the [Releases](https://github.com/arcdrift/arcdrift/releases) page, verify it against `SHA256SUMS.txt`, then:
 
 ```bash
-tar -xzf arc-standalone-0.1.0-linux-x86_64.tar.gz
+tar -xzf arc-standalone-0.1.1-linux-x86_64.tar.gz
 ./arc/bin/arc scan . --output architecture.arc.mmd   # snapshot your architecture as a Git-native Mermaid spec
 ./arc/bin/arc check .                                # cycles + boundary rules + cross-language contracts
 ./arc/bin/arc ui .                                   # interactive C4 explorer at http://127.0.0.1:4747

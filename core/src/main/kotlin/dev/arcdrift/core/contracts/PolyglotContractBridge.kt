@@ -66,6 +66,7 @@ object PolyglotContractBridge {
     private val SCHEME_HOST_PREFIX = Regex("""^https?://[^/]+""", RegexOption.IGNORE_CASE)
     private val LEADING_BASE_VARS_PREFIX = Regex("""^(?:\$\{[^}/]+}|\{[^}/]+})+(?=/|[a-zA-Z])""")
     private val COLON_OR_ANGLE_PARAM = Regex("""<[^>/]+>|(?<=/):[a-zA-Z_][a-zA-Z0-9_]*""")
+    private val COLLAPSE_SLASHES_REGEX = Regex("/+")
 
     fun exportProducerManifest(graph: ArcGraph): ContractFederationManifest {
         val exported = mutableListOf<ExportedContractProducer>()
@@ -183,6 +184,14 @@ object PolyglotContractBridge {
         var edgeCounter = 1
         var violationCounter = 1
 
+        val producersByProtoAndKey = producers.groupBy { (_, prodContract) ->
+            prodContract.protocol.lowercase() to normalizeEndpointKey(prodContract.protocol, prodContract.pathOrTopic)
+        }
+        val edgeIndexByKey = linkedMapOf<String, Int>()
+        linkedEdges.forEachIndexed { idx, edge ->
+            edgeIndexByKey.putIfAbsent("${edge.sourceId}->${edge.targetId}:${edge.kind}", idx)
+        }
+
         val hasCustomManagementProducer = producers.any { (_, prod) ->
             val p = normalizeEndpointKey(prod.protocol, prod.pathOrTopic)
             p.startsWith("/management/") || p.startsWith("/actuator/")
@@ -195,11 +204,11 @@ object PolyglotContractBridge {
             ) {
                 continue
             }
-            val matchingProducers = producers.filter { (_, prodContract) ->
-                prodContract.protocol.equals(consumerContract.protocol, ignoreCase = true) &&
-                    methodsCompatible(prodContract.methodOrAction, consumerContract.methodOrAction) &&
-                    normalizeEndpointKey(prodContract.protocol, prodContract.pathOrTopic) == normConsumerPath
-            }
+            val matchingProducers = producersByProtoAndKey[consumerContract.protocol.lowercase() to normConsumerPath]
+                .orEmpty()
+                .filter { (_, prodContract) ->
+                    methodsCompatible(prodContract.methodOrAction, consumerContract.methodOrAction)
+                }
 
             if (matchingProducers.isEmpty()) {
                 val candidateProducer = findCandidateRouteMismatchProducer(consumerContract, normConsumerPath, producers)
@@ -223,9 +232,7 @@ object PolyglotContractBridge {
                         )
                     )
                     val edgeKey = "${consumerNode.id}->${producerNode.id}:${EdgeKind.HTTP_CONTRACT}"
-                    val existingIdx = linkedEdges.indexOfFirst {
-                        it.sourceId == consumerNode.id && it.targetId == producerNode.id && it.kind == EdgeKind.HTTP_CONTRACT
-                    }
+                    val existingIdx = edgeIndexByKey[edgeKey] ?: -1
                     if (existingIdx >= 0) {
                         val prev = linkedEdges[existingIdx]
                         val nextLabel = "${consumerContract.methodOrAction} ${consumerContract.pathOrTopic} ≠ ${producerContract.pathOrTopic}"
@@ -237,6 +244,7 @@ object PolyglotContractBridge {
                         )
                     } else if (edgeKey !in existingEdgeKeys) {
                         existingEdgeKeys.add(edgeKey)
+                        edgeIndexByKey[edgeKey] = linkedEdges.size
                         linkedEdges.add(
                             ArcEdge(
                                 id = "contract-edge-${edgeCounter++}",
@@ -342,9 +350,7 @@ object PolyglotContractBridge {
                 }
 
                 val edgeKey = "${consumerNode.id}->${producerNode.id}:${EdgeKind.HTTP_CONTRACT}"
-                val existingIdx = linkedEdges.indexOfFirst {
-                    it.sourceId == consumerNode.id && it.targetId == producerNode.id && it.kind == EdgeKind.HTTP_CONTRACT
-                }
+                val existingIdx = edgeIndexByKey[edgeKey] ?: -1
                 if (existingIdx >= 0) {
                     val prev = linkedEdges[existingIdx]
                     val nextLabel = "${consumerContract.methodOrAction} ${consumerContract.pathOrTopic}"
@@ -375,6 +381,7 @@ object PolyglotContractBridge {
                         diffStatus = if (hasViolation) DiffStatus.VIOLATION else DiffStatus.UNCHANGED,
                         violations = listOfNotNull(driftMsg)
                     )
+                    edgeIndexByKey[edgeKey] = linkedEdges.size
                     linkedEdges.add(newEdge)
                 }
             }
@@ -433,7 +440,7 @@ object PolyglotContractBridge {
         val withoutQuery = rawPath.trim().substringBefore('?').substringBefore('#')
         val withoutSchemeHost = SCHEME_HOST_PREFIX.replace(withoutQuery, "")
         val withoutBaseVar = LEADING_BASE_VARS_PREFIX.replace(withoutSchemeHost, "")
-        val collapsedSlashes = withoutBaseVar.replace(Regex("/+"), "/")
+        val collapsedSlashes = withoutBaseVar.replace(COLLAPSE_SLASHES_REGEX, "/")
         val trimmed = collapsedSlashes.trimEnd('/').ifEmpty { "/" }
         val withLeading = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
         val bracedReplaced = replaceBalancedBraceParams(withLeading)

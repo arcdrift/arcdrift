@@ -93,6 +93,23 @@ export function filterGraphByZoomAndDiff(
     (n) => n.c4Level === 'L3_COMPONENT' || n.c4Level === 'L4_CODE'
   );
   const hasPackageContainers = graph.nodes.some((n) => n.kind === 'PACKAGE');
+  const containerIdsWithQueryMatch = new Set<string>();
+  if (query.length > 0 && maxZoomLevel === 'L2_CONTAINER') {
+    for (const n of graph.nodes) {
+      const matchId = n.id.toLowerCase().includes(query);
+      const matchLabel = n.label.toLowerCase().includes(query);
+      const matchStereo = n.stereotypes.some((s) => s.toLowerCase().includes(query));
+      if (matchId || matchLabel || matchStereo) {
+        const visited = new Set<string>();
+        let pid = n.parentId;
+        while (pid && !visited.has(pid)) {
+          visited.add(pid);
+          containerIdsWithQueryMatch.add(pid);
+          pid = nodeById.get(pid)?.parentId;
+        }
+      }
+    }
+  }
 
   const visibleNodes = graph.nodes.filter((n) => {
     const isRootPolyglotClientInL2 =
@@ -123,7 +140,7 @@ export function filterGraphByZoomAndDiff(
       const matchId = n.id.toLowerCase().includes(query);
       const matchLabel = n.label.toLowerCase().includes(query);
       const matchStereo = n.stereotypes.some((s) => s.toLowerCase().includes(query));
-      return matchId || matchLabel || matchStereo;
+      return matchId || matchLabel || matchStereo || containerIdsWithQueryMatch.has(n.id);
     }
     return true;
   });
@@ -259,13 +276,11 @@ export const DEFAULT_MAX_CANVAS_EDGES = 600;
 
 /**
  * Picks an initial C4 zoom level that keeps large monorepos responsive without freezing layout/DOM.
+ * Uses only levels exposed in SpecToolbar (`L2_CONTAINER` / `L3_COMPONENT`) so the selector and graph stay in sync.
  */
 export function selectInitialZoomLevel(graph: ArcGraph): C4Level {
   const l3Count = filterGraphByZoomAndDiff(graph, 'L3_COMPONENT', false).nodes.length;
-  if (l3Count <= 150) return 'L3_COMPONENT';
-  const l2Count = filterGraphByZoomAndDiff(graph, 'L2_CONTAINER', false).nodes.length;
-  if (l2Count <= 250) return 'L2_CONTAINER';
-  return 'L1_SYSTEM';
+  return l3Count <= 150 ? 'L3_COMPONENT' : 'L2_CONTAINER';
 }
 
 export interface BoundedCanvasGraph {
@@ -291,6 +306,7 @@ export function capGraphForCanvas(
   if (graph.nodes.length > maxNodes) {
     const connectedIds = new Set<string>();
     const cycleNodeIds = new Set<string>();
+    const changedEdgeNodeIds = new Set<string>();
     for (const e of graph.edges) {
       connectedIds.add(e.sourceId);
       connectedIds.add(e.targetId);
@@ -298,11 +314,16 @@ export function capGraphForCanvas(
         cycleNodeIds.add(e.sourceId);
         cycleNodeIds.add(e.targetId);
       }
+      if (e.diffStatus !== 'UNCHANGED') {
+        changedEdgeNodeIds.add(e.sourceId);
+        changedEdgeNodeIds.add(e.targetId);
+      }
     }
     const scoreNode = (n: ArcGraph['nodes'][number]): number => {
       let score = 0;
       if (n.diffStatus === 'VIOLATION' || (n.violations?.length ?? 0) > 0) score += 1000;
       if (n.diffStatus !== 'UNCHANGED' || n.kind === 'GHOST_SPEC') score += 400;
+      if (changedEdgeNodeIds.has(n.id)) score += 300;
       if ((n.contracts?.length ?? 0) > 0) score += 200;
       if (cycleNodeIds.has(n.id)) score += 100;
       if (connectedIds.has(n.id)) score += 50;
@@ -449,6 +470,10 @@ export function diffStatusBadgeColor(status: DiffStatus): {
   }
 }
 
+export function isIdeBridgeConnected(): boolean {
+  return typeof window !== 'undefined' && typeof window.__arcdriftPostMessage === 'function';
+}
+
 export function sendIdeMessage(msg: OutgoingIdeMessage): void {
   const serialized = JSON.stringify(msg);
   if (typeof window !== 'undefined') {
@@ -456,6 +481,9 @@ export function sendIdeMessage(msg: OutgoingIdeMessage): void {
       window.__arcdriftPostMessage(serialized);
     } else {
       window.__arcdriftPendingOutbound = window.__arcdriftPendingOutbound || [];
+      if (window.__arcdriftPendingOutbound.length >= 50) {
+        window.__arcdriftPendingOutbound.shift();
+      }
       window.__arcdriftPendingOutbound.push(serialized);
     }
   }

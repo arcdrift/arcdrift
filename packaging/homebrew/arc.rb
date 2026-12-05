@@ -3,7 +3,7 @@ class Arc < Formula
   # and attached to each GitHub Release as `arc.rb`. Copy that rendered file into your tap.
   desc "IDE-agnostic AI Architecture Control Plane, Spec-and-Verify Engine, and MCP Server"
   homepage "https://github.com/arcdrift/arcdrift"
-  version "0.1.0"
+  version "0.1.1"
   license "Apache-2.0"
 
   on_macos do

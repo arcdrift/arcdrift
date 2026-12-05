@@ -381,7 +381,8 @@ object ArcMermaidParser {
                 requestDto = parts.getOrNull(4)?.let(::decodeContractColumn)?.ifEmpty { null },
                 responseDto = parts.getOrNull(5)?.let(::decodeContractColumn)?.ifEmpty { null },
                 dtoFields = fieldsMap,
-                requestDtoFields = reqFieldsMap
+                requestDtoFields = reqFieldsMap,
+                targetHost = parts.getOrNull(8)?.let(::decodeContractColumn)?.ifEmpty { null }
             )
         }
     }

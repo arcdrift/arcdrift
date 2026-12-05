@@ -127,7 +127,7 @@ object ArcDriftSpiLoader {
                     provider.loadOrgRules(graph.projectName, repoRoot)
                 } catch (ise: IllegalStateException) {
                     throw ise
-                } catch (_: Throwable) {
+                } catch (_: Exception) {
                     emptyList()
                 }
             }
@@ -151,7 +151,7 @@ object ArcDriftSpiLoader {
                     provider.loadUpstreamManifests(projectName, repoRoot)
                 } catch (ise: IllegalStateException) {
                     throw ise
-                } catch (_: Throwable) {
+                } catch (_: Exception) {
                     emptyList()
                 }
             }

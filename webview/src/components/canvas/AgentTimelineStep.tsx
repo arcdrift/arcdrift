@@ -31,7 +31,7 @@ const rawPreStyle: React.CSSProperties = {
   overflowY: 'auto'
 };
 
-export const AgentTimelineStep: React.FC<AgentTimelineStepProps> = ({
+export const AgentTimelineStep: React.FC<AgentTimelineStepProps> = React.memo(({
   step,
   index,
   nodes,
@@ -165,4 +165,4 @@ export const AgentTimelineStep: React.FC<AgentTimelineStepProps> = ({
       )}
     </div>
   );
-};
+});

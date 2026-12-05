@@ -149,17 +149,21 @@ class ArcDriftIgnore(
         }
 
         private fun globToRegex(glob: String, crossSlash: Boolean, ignoreCase: Boolean): Regex {
+            val collapsed = glob
+                .replace(Regex("\\*{3,}"), "**")
+                .replace(Regex("(?:\\*\\*/){2,}"), "**/")
+                .replace(Regex("(?:\\*\\*){2,}"), "**")
             val sb = StringBuilder("^")
             var i = 0
-            while (i < glob.length) {
-                val ch = glob[i]
+            while (i < collapsed.length) {
+                val ch = collapsed[i]
                 when {
-                    ch == '/' && i + 3 == glob.length && glob[i + 1] == '*' && glob[i + 2] == '*' -> {
+                    ch == '/' && i + 3 == collapsed.length && collapsed[i + 1] == '*' && collapsed[i + 2] == '*' -> {
                         sb.append("(?:/.*)?")
                         i += 3
                     }
-                    ch == '*' && i + 1 < glob.length && glob[i + 1] == '*' -> {
-                        if (i + 2 < glob.length && glob[i + 2] == '/') {
+                    ch == '*' && i + 1 < collapsed.length && collapsed[i + 1] == '*' -> {
+                        if (i + 2 < collapsed.length && collapsed[i + 2] == '/') {
                             sb.append("(?:.*/)?")
                             i += 3
                         } else {

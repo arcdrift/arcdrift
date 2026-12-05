@@ -134,6 +134,11 @@ class ArcDriftProjectService(private val project: Project) : Disposable {
         refreshAlarm.addRequest({ if (!project.isDisposed) refreshProjectGraph() }, delayMs)
     }
 
+    fun scheduleRefreshIfIdle(delayMs: Int = 50) {
+        if (project.isDisposed || !refreshAlarm.isEmpty) return
+        refreshAlarm.addRequest({ if (!project.isDisposed) refreshProjectGraph() }, delayMs)
+    }
+
     internal fun resolveFallbackProjectGraph(
         uastGraph: ArcGraph,
         basePath: String?,
@@ -157,7 +162,9 @@ class ArcDriftProjectService(private val project: Project) : Disposable {
 
     fun refreshProjectGraph(): ArcGraph {
         val seq = refreshSeq.incrementAndGet()
+        val isDumb = DumbService.isDumb(project)
         val specRules = loadRulesFromSpecFile()
+        var extractionSucceeded = true
         val extracted = try {
             val uastGraph = UastGraphExtractor.extractProjectGraph(project, specRules)
             resolveFallbackProjectGraph(uastGraph, project.basePath, specRules)
@@ -165,7 +172,10 @@ class ArcDriftProjectService(private val project: Project) : Disposable {
             throw pce
         } catch (ce: CancellationException) {
             throw ce
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            extractionSucceeded = false
+            com.intellij.openapi.diagnostic.Logger.getInstance(ArcDriftProjectService::class.java)
+                .warn("ArcDrift graph refresh failed: ${e.message}", e)
             currentGraph
         }
         val rootDir = project.basePath?.let { File(it) }?.takeIf { it.exists() }
@@ -175,7 +185,9 @@ class ArcDriftProjectService(private val project: Project) : Disposable {
             extracted
         }
         val annotated = ArcRuleEngine.annotateViolations(withOrgRules, ArcRuleEngine.evaluate(withOrgRules))
-        hasCompletedInitialScan.set(true)
+        if (extractionSucceeded && !isDumb) {
+            hasCompletedInitialScan.set(true)
+        }
         if (seq == refreshSeq.get() && (annotated.nodes.isNotEmpty() || currentGraph.nodes.isEmpty())) {
             updateGraph(annotated)
         }
@@ -183,6 +195,7 @@ class ArcDriftProjectService(private val project: Project) : Disposable {
     }
 
     fun updateGraph(newGraph: ArcGraph) {
+        refreshSeq.incrementAndGet()
         currentGraph = newGraph
         inMemoryAdapter = InMemoryGraphRefactoringAdapter(
             newGraph,

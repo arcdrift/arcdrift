@@ -271,6 +271,41 @@ object KotlinAstSourceMutator : JvmAstSourceRewriter {
         return found
     }
 
+    private fun collectReferencedTypeNamesInternal(methodsText: String): Set<String> {
+        val lfStub = normalizeLf(methodsText)
+        val wrapped = if (lfStub.contains("class ") || lfStub.contains("interface ") || lfStub.contains("object ") || lfStub.contains("package ")) {
+            lfStub
+        } else {
+            "interface __Stub {\n$lfStub\n}"
+        }
+        val stubCst = KotlinTreeSitterSupport.parse(wrapped)
+        val names = HashSet<String>()
+        walkNamed(stubCst.root) { node ->
+            if (isInsideImportOrPackage(node)) return@walkNamed
+            when (node.type) {
+                "type_identifier" -> {
+                    val parent = node.parent
+                    val parentType = parent?.type
+                    if (parentType == "callable_reference") {
+                        names.add(stubCst.slice(node).trim())
+                    } else if (parentType == "user_type" && !parent.isNull) {
+                        val firstPart = namedChildren(parent)
+                            .firstOrNull { it.type == "type_identifier" || it.type == "simple_identifier" }
+                        if (firstPart != null && firstPart.startByte == node.startByte) {
+                            names.add(stubCst.slice(node).trim())
+                        }
+                    }
+                }
+                "simple_identifier" -> {
+                    if (isExpressionReferenceIdentifier(node)) {
+                        names.add(stubCst.slice(node).trim())
+                    }
+                }
+            }
+        }
+        return names
+    }
+
     override fun extractNeededImports(
         srcText: String,
         methodsText: String,
@@ -288,8 +323,9 @@ object KotlinAstSourceMutator : JvmAstSourceRewriter {
     ): List<String> {
         val result = collectReferencedImportLinesInternal(srcText, methodsText).toMutableList()
         if (srcPkg.isNotEmpty() && srcPkg != targetPkg) {
+            val referencedNames = collectReferencedTypeNamesInternal(methodsText)
             for (node in graphNodes) {
-                if (node.parentId == srcPkg && containsTypeReferenceInternal(methodsText, node.label)) {
+                if (node.parentId == srcPkg && node.label in referencedNames) {
                     val stmt = "import ${node.id}"
                     if (stmt !in result) result.add(stmt)
                 }

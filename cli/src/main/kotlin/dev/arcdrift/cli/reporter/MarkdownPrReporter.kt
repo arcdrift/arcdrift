@@ -118,6 +118,8 @@ object MarkdownPrReporter {
         var cleaned = raw.replace("\r\n", " ").replace('\n', ' ').replace('\r', ' ')
             .replace("<", "&lt;")
             .replace(">", "&gt;")
+            .replace("[", "\\[")
+            .replace("]", "\\]")
         if (escapePipe) {
             cleaned = cleaned.replace("|", "\\|")
         }

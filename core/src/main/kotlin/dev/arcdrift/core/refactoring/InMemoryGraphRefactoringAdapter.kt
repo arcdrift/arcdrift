@@ -31,7 +31,7 @@ class InMemoryGraphRefactoringAdapter(
                 customScanner?.invoke(dir) ?: PolyglotRepoScanner.scanRepository(dir)
             } catch (ise: IllegalStateException) {
                 throw ise
-            } catch (_: Throwable) {
+            } catch (_: Exception) {
                 null
             }
             if (rescanned != null && rescanned.nodes.isNotEmpty()) {
@@ -500,7 +500,7 @@ class InMemoryGraphRefactoringAdapter(
         return RefactoringResult(
             success = true,
             summary = "${if (previewOnly) "[Preview] " else ""}Extracted interface '${cmd.interfaceSimpleName}' ($interfaceId) from '${sourceNode.label}' and rewired callers.",
-            touchedFiles = (listOf(primaryCreatedPath) + impactedFiles).distinct()
+            touchedFiles = (listOf(primaryCreatedPath) + impactedFiles).distinct().sorted()
         )
     }
 
@@ -577,7 +577,7 @@ class InMemoryGraphRefactoringAdapter(
                         specRelPath = specFile.relativeToOrSelf(dir.canonicalFile).invariantSeparatorsPath
                         DiskSourceTransaction.execute { tx ->
                             val existingSpec = if (specFile.exists()) {
-                                runCatching { dev.arcdrift.core.codec.ArcMermaidParser.parse(specFile.readText(Charsets.UTF_8)) }.getOrNull()
+                                dev.arcdrift.core.codec.ArcMermaidParser.parse(specFile.readText(Charsets.UTF_8))
                             } else null
                             val baseSpec = existingSpec ?: ArcGraph(
                                 projectName = currentGraph.projectName,

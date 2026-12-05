@@ -378,11 +378,27 @@ object TypeScriptAstParser {
         }
     }
 
+    private fun unwrapGenericWrapper(raw: String, wrapperName: String): String? {
+        val prefix = "$wrapperName<"
+        if (!raw.startsWith(prefix) || !raw.endsWith(">")) return null
+        var depth = 0
+        for (i in prefix.length - 1 until raw.length) {
+            when (raw[i]) {
+                '<' -> depth++
+                '>' -> {
+                    depth--
+                    if (depth == 0) {
+                        return if (i == raw.length - 1) raw.substring(prefix.length, raw.length - 1).trim() else null
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     private fun unwrapTsDtoTypeName(raw: String): String {
         var s = raw.trim()
-        if (s.startsWith("Array<") && s.endsWith(">")) {
-            s = s.removePrefix("Array<").removeSuffix(">").trim()
-        }
+        unwrapGenericWrapper(s, "Array")?.let { s = it }
         while (s.endsWith("[]")) {
             s = s.removeSuffix("[]").trim()
         }
@@ -517,14 +533,11 @@ object TypeScriptAstParser {
                 val retNode = curr.getChildByFieldName("return_type")
                 if (!retNode.isNull) {
                     val retText = sliceText(bytes, retNode).removePrefix(":").trim()
-                    if (retText.startsWith("Promise<") && retText.endsWith(">")) {
-                        return unwrapTsDtoTypeName(retText.removePrefix("Promise<").removeSuffix(">").trim())
+                    unwrapGenericWrapper(retText, "Promise")?.let { inner ->
+                        return unwrapTsDtoTypeName(inner)
                     }
-                    if (retText.startsWith("Observable<") && retText.endsWith(">")) {
-                        val inner = retText.removePrefix("Observable<").removeSuffix(">").trim()
-                        val unwrappedResp = if (inner.startsWith("HttpResponse<") && inner.endsWith(">")) {
-                            inner.removePrefix("HttpResponse<").removeSuffix(">").trim()
-                        } else inner
+                    unwrapGenericWrapper(retText, "Observable")?.let { inner ->
+                        val unwrappedResp = unwrapGenericWrapper(inner, "HttpResponse") ?: inner
                         return unwrapTsDtoTypeName(unwrappedResp).takeIf {
                             it !in setOf("any", "unknown", "void", "undefined", "number", "string", "boolean")
                         }

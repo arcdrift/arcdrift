@@ -21,6 +21,45 @@ export interface OpenFileTarget {
   nodeId?: string;
 }
 
+interface NodeLookupIndex {
+  nonContainerNodes: ArcNode[];
+  byExactPath: Map<string, ArcNode>;
+  byBaseNameLower: Map<string, ArcNode>;
+  byLabelOrId: Map<string, ArcNode>;
+}
+
+const nodeIndexCache = new WeakMap<ArcNode[], NodeLookupIndex>();
+
+function getNodeLookupIndex(nodes: ArcNode[]): NodeLookupIndex {
+  const cached = nodeIndexCache.get(nodes);
+  if (cached) return cached;
+
+  const nonContainerNodes: ArcNode[] = [];
+  const byExactPath = new Map<string, ArcNode>();
+  const byBaseNameLower = new Map<string, ArcNode>();
+  const byLabelOrId = new Map<string, ArcNode>();
+
+  for (const n of nodes) {
+    if (n.kind === 'PACKAGE' || n.kind === 'SYSTEM' || n.kind === 'MODULE') continue;
+    nonContainerNodes.push(n);
+    if (!byLabelOrId.has(n.label)) byLabelOrId.set(n.label, n);
+    if (!byLabelOrId.has(n.id)) byLabelOrId.set(n.id, n);
+    const sp = n.source?.filePath?.replace(/\\/g, '/');
+    if (sp) {
+      if (!byExactPath.has(sp)) byExactPath.set(sp, n);
+      const base = sp.split('/').pop()?.toLowerCase();
+      if (base && !byBaseNameLower.has(base)) byBaseNameLower.set(base, n);
+    } else {
+      const lbl = n.label.toLowerCase();
+      if (!byBaseNameLower.has(lbl)) byBaseNameLower.set(lbl, n);
+    }
+  }
+
+  const index: NodeLookupIndex = { nonContainerNodes, byExactPath, byBaseNameLower, byLabelOrId };
+  nodeIndexCache.set(nodes, index);
+  return index;
+}
+
 /**
  * Parses a potential file path, `file://` URL, or known `ArcNode` reference into a structured
  * `FileReference` suitable for rendering as an Antigravity-style interactive `<FileChip />`.
@@ -56,6 +95,7 @@ export function parseFileReference(
 
   const normalized = working.replace(/\\/g, '/').trim();
   if (!normalized || /\s/.test(normalized)) return null;
+  if (normalized.split('/').includes('..')) return null;
 
   const baseName = normalized.split('/').pop() || normalized;
   const dotIdx = baseName.lastIndexOf('.');
@@ -64,22 +104,16 @@ export function parseFileReference(
   if (ext && RECOGNIZED_FILE_EXTENSIONS.has(ext)) {
     const cleanRel = normalized.replace(/^\.?\//, '');
     const hasPathSegment = cleanRel.includes('/');
-    const nonContainerNodes = nodes.filter(
-      (n) => n.kind !== 'PACKAGE' && n.kind !== 'SYSTEM' && n.kind !== 'MODULE'
-    );
+    const idx = getNodeLookupIndex(nodes);
     const matchedNode =
-      nonContainerNodes.find((n) => {
-        const sp = n.source?.filePath?.replace(/\\/g, '/');
-        if (!sp) return false;
-        return sp === normalized || sp === cleanRel || sp.endsWith(`/${cleanRel}`);
-      }) ??
-      (!hasPathSegment
-        ? nonContainerNodes.find((n) => {
+      idx.byExactPath.get(normalized) ??
+      idx.byExactPath.get(cleanRel) ??
+      (hasPathSegment
+        ? idx.nonContainerNodes.find((n) => {
             const sp = n.source?.filePath?.replace(/\\/g, '/');
-            if (!sp) return n.label.toLowerCase() === baseName.toLowerCase();
-            return sp.split('/').pop()?.toLowerCase() === baseName.toLowerCase();
+            return sp ? sp.endsWith(`/${cleanRel}`) : false;
           })
-        : undefined);
+        : idx.byBaseNameLower.get(baseName.toLowerCase()));
 
     const isGenericArcSpecExt =
       normalized === '.arc.mmd' ||
@@ -105,13 +139,7 @@ export function parseFileReference(
   }
 
   if (nodes.length > 0 && /^[A-Za-z_][A-Za-z0-9_.]*$/.test(normalized)) {
-    const matchedNode = nodes.find(
-      (n) =>
-        n.kind !== 'PACKAGE' &&
-        n.kind !== 'SYSTEM' &&
-        n.kind !== 'MODULE' &&
-        (n.label === normalized || n.id === normalized)
-    );
+    const matchedNode = getNodeLookupIndex(nodes).byLabelOrId.get(normalized);
     if (matchedNode) {
       const filePath =
         matchedNode.source?.filePath ||

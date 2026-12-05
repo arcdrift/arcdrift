@@ -25,6 +25,7 @@ export function buildReactFlowNodesAndEdges(
     position:
       (respectManualPositions ? manualPositions[n.id] : undefined) ??
       positions[n.id] ?? { x: 80, y: 80 },
+    style: { width: 300 },
     data: {
       arcNode: n,
       onNavigateToSource,
@@ -177,6 +178,7 @@ export interface CanvasIncomingState {
   agentMaxTurns: number;
   agentRunning: boolean;
   agentSteps: AgentStepEvent[];
+  scanning?: boolean;
   autoPersistModel?: string;
   saveLoadedConfig?: {
     baseUrl: string;
@@ -204,6 +206,21 @@ export function createNextGhostSpecNode(existingNodes: ArcNode[]): ArcNode {
   };
 }
 
+function normalizeIncomingGraph(raw: ArcGraph): ArcGraph {
+  return {
+    ...raw,
+    projectName: typeof raw.projectName === 'string' ? raw.projectName : 'ArcDrift',
+    nodes: raw.nodes.map((n) => ({
+      ...n,
+      stereotypes: Array.isArray(n.stereotypes) ? n.stereotypes : [],
+      members: Array.isArray(n.members) ? n.members : [],
+      contracts: Array.isArray(n.contracts) ? n.contracts : []
+    })),
+    edges: Array.isArray(raw.edges) ? raw.edges : [],
+    rules: Array.isArray(raw.rules) ? raw.rules : []
+  };
+}
+
 export function reduceIncomingIdeMessage(
   prev: CanvasIncomingState,
   message: IncomingIdeMessage
@@ -214,20 +231,35 @@ export function reduceIncomingIdeMessage(
     saveLoadedConfig: undefined
   };
 
+  if (!message || typeof message !== 'object' || typeof (message as { type?: unknown }).type !== 'string') {
+    return next;
+  }
+
   if (message.type === 'GRAPH_UPDATED' || message.type === 'DIFF_UPDATED') {
-    if (message.graph && Array.isArray(message.graph.nodes)) {
-      next.graph = message.graph;
-      next.statusToast = `Graph synchronized (${pluralize(message.graph.nodes.length, 'component')})`;
+    if (message.graph && typeof message.graph === 'object' && Array.isArray(message.graph.nodes)) {
+      const normalizedGraph = normalizeIncomingGraph(message.graph);
+      next.graph = normalizedGraph;
+      next.scanning = false;
+      next.statusToast = `Graph synchronized (${pluralize(normalizedGraph.nodes.length, 'component')})`;
     }
+  } else if (message.type === 'SCAN_IN_PROGRESS') {
+    const projectName = typeof message.projectName === 'string' && message.projectName ? message.projectName : 'Project';
+    next.scanning = true;
+    next.graph = { projectName, metadata: {}, nodes: [], edges: [], rules: [] };
+    next.statusToast = `Parsing ${projectName} architecture...`;
   } else if (message.type === 'NOTIFICATION') {
-    next.statusToast = message.message;
+    if (typeof message.message === 'string') {
+      next.statusToast = message.message;
+    }
   } else if (message.type === 'THEME_CHANGED') {
-    next.theme = message.theme;
+    if (message.theme === 'dark' || message.theme === 'light') {
+      next.theme = message.theme;
+    }
   } else if (message.type === 'AGENT_CONFIG_LOADED') {
-    const effectiveApiKey = message.apiKey || prev.agentApiKey || '';
+    const effectiveApiKey = (typeof message.apiKey === 'string' ? message.apiKey : '') || prev.agentApiKey || '';
     const loadedConfig = {
-      baseUrl: message.baseUrl || DEFAULT_AGENT_BASE_URL,
-      model: message.model || '',
+      baseUrl: (typeof message.baseUrl === 'string' && message.baseUrl) || DEFAULT_AGENT_BASE_URL,
+      model: (typeof message.model === 'string' && message.model) || '',
       apiKey: effectiveApiKey,
       maxTurns: sanitizeMaxTurns(message.maxTurns)
     };
@@ -238,7 +270,7 @@ export function reduceIncomingIdeMessage(
     next.agentMaxTurns = loadedConfig.maxTurns;
     next.saveLoadedConfig = loadedConfig;
   } else if (message.type === 'AGENT_MODELS_LOADED') {
-    if (message.error) {
+    if (typeof message.error === 'string' && message.error) {
       next.agentSteps = [
         ...prev.agentSteps,
         {
@@ -252,17 +284,20 @@ export function reduceIncomingIdeMessage(
         }
       ];
     } else {
-      next.agentModels = message.models;
-      if (message.models.length > 0 && !prev.agentModel) {
-        next.agentModel = message.models[0];
-        next.autoPersistModel = message.models[0];
+      const models = Array.isArray(message.models)
+        ? message.models.filter((m): m is string => typeof m === 'string')
+        : [];
+      next.agentModels = models;
+      if (models.length > 0 && !prev.agentModel) {
+        next.agentModel = models[0];
+        next.autoPersistModel = models[0];
       }
       next.agentSteps = [
         ...prev.agentSteps,
         {
           kind: 'status',
-          title: `Discovered ${pluralize(message.models.length, 'model')} from ${message.baseUrl}`,
-          detail: message.models.join(', '),
+          title: `Discovered ${pluralize(models.length, 'model')} from ${typeof message.baseUrl === 'string' ? message.baseUrl : ''}`,
+          detail: models.join(', '),
           turn: 0,
           maxTurns: prev.agentMaxTurns,
           done: false,
@@ -271,6 +306,9 @@ export function reduceIncomingIdeMessage(
       ];
     }
   } else if (message.type === 'AGENT_STEP') {
+    if (!message.step || typeof message.step !== 'object' || typeof message.step.title !== 'string') {
+      return next;
+    }
     next.agentSteps = [...prev.agentSteps, message.step];
     next.statusToast = message.step.title;
     const autoSelectedMatch = message.step.title.match(/auto-selected '([^']+)'/);
@@ -282,6 +320,9 @@ export function reduceIncomingIdeMessage(
       next.agentRunning = false;
     }
   } else if (message.type === 'AGENT_PROGRESS') {
+    if (typeof message.logLine !== 'string') {
+      return next;
+    }
     next.agentSteps = [
       ...prev.agentSteps,
       {

@@ -193,7 +193,7 @@ object ArcMermaidSerializer {
                 val reqFieldsStr = c.requestDtoFields.entries.joinToString(",") {
                     "${encodeContractMapKey(it.key)}=${encodeContractFieldValue(it.value)}"
                 }
-                val base = listOf(
+                val cols = mutableListOf(
                     encodeContractColumn(c.protocol),
                     encodeContractColumn(c.methodOrAction),
                     encodeContractColumn(c.pathOrTopic),
@@ -201,8 +201,15 @@ object ArcMermaidSerializer {
                     encodeContractColumn(c.requestDto.orEmpty()),
                     encodeContractColumn(c.responseDto.orEmpty()),
                     fieldsStr
-                ).joinToString("|")
-                if (reqFieldsStr.isNotEmpty()) "$base|$reqFieldsStr" else base
+                )
+                val targetHost = c.targetHost.orEmpty()
+                if (reqFieldsStr.isNotEmpty() || targetHost.isNotEmpty()) {
+                    cols.add(reqFieldsStr)
+                }
+                if (targetHost.isNotEmpty()) {
+                    cols.add(encodeContractColumn(targetHost))
+                }
+                cols.joinToString("|")
             }
             " contracts=\"${escapeAttr(encoded)}\""
         } else {
@@ -280,5 +287,11 @@ object ArcMermaidSerializer {
             .replace("\r", "\\r")
 
     private fun escapeMermaidLabel(raw: String): String =
-        raw.replace("\"", "'").replace("\n", " ").replace("\r", "")
+        raw
+            .replace("&", "&amp;")
+            .replace("<", "&lt;")
+            .replace(">", "&gt;")
+            .replace("\"", "'")
+            .replace("\n", " ")
+            .replace("\r", "")
 }

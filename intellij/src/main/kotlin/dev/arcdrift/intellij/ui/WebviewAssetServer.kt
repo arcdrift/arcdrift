@@ -55,8 +55,8 @@ internal object WebviewLoopbackServer {
         var createdServer: HttpServer? = null
         var createdExec: java.util.concurrent.ExecutorService? = null
         return try {
-            val server = runCatching { HttpServer.create(InetSocketAddress("127.0.0.1", 49281), 0) }
-                .getOrElse { HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0) }
+            val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+            val expectedHost = "127.0.0.1:${server.address.port}"
             createdServer = server
             val exec = java.util.concurrent.Executors.newCachedThreadPool { r ->
                 Thread(r, "arcdrift-webview-loopback").apply { isDaemon = true }
@@ -65,6 +65,11 @@ internal object WebviewLoopbackServer {
             server.executor = exec
             server.createContext("/") { exchange ->
                 try {
+                    val hostHeader = exchange.requestHeaders.getFirst("Host")?.trim()
+                    if (hostHeader == null || !hostHeader.equals(expectedHost, ignoreCase = true)) {
+                        exchange.sendResponseHeaders(403, -1)
+                        return@createContext
+                    }
                     val method = exchange.requestMethod?.uppercase() ?: "GET"
                     if (method != "GET" && method != "HEAD") {
                         exchange.responseHeaders.set("Allow", "GET, HEAD")
@@ -116,7 +121,9 @@ internal object WebviewLoopbackServer {
                 }
             }
             "$url/index.html"
-        } catch (_: Throwable) {
+        } catch (e: Exception) {
+            com.intellij.openapi.diagnostic.Logger.getInstance(WebviewLoopbackServer::class.java)
+                .warn("Failed to start WebviewLoopbackServer: ${e.message}", e)
             runCatching { createdServer?.stop(0) }
             runCatching { createdExec?.shutdownNow() }
             null
