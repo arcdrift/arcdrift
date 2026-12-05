@@ -24,13 +24,15 @@ data class BlastRadiusReport(
  */
 object BlastRadiusDiffer {
 
+    private data class EdgePairKey(val sourceId: String, val targetId: String, val kind: String)
+
     fun diff(baseline: ArcGraph, current: ArcGraph, maxDepth: Int = 3): BlastRadiusReport {
         val effectiveMaxDepth = maxDepth.coerceAtLeast(0)
         val baseNodes = baseline.nodeMap()
         val currNodes = current.nodeMap()
 
-        val addedIds = mutableListOf<String>()
-        val modifiedIds = mutableListOf<String>()
+        val addedIds = HashSet<String>()
+        val modifiedIds = HashSet<String>()
         val removedIds = mutableListOf<String>()
 
         for ((id, currNode) in currNodes) {
@@ -48,12 +50,14 @@ object BlastRadiusDiffer {
             }
         }
 
-        val baseEdgesByPairGroups = baseline.edges.groupBy { "${it.sourceId}->${it.targetId}:${it.kind}" }
-        val currEdgesByPairGroups = current.edges.groupBy { "${it.sourceId}->${it.targetId}:${it.kind}" }
-        val multiEdgePairs = (baseEdgesByPairGroups.filterValues { it.size > 1 }.keys +
-            currEdgesByPairGroups.filterValues { it.size > 1 }.keys)
-        val baseEdgesByPair = baseline.edges.associateBy { "${it.sourceId}->${it.targetId}:${it.kind}" }
-        val currEdgesByPair = current.edges.associateBy { "${it.sourceId}->${it.targetId}:${it.kind}" }
+        val baseEdgesByPairGroups = baseline.edges.groupBy { EdgePairKey(it.sourceId, it.targetId, it.kind) }
+        val currEdgesByPairGroups = current.edges.groupBy { EdgePairKey(it.sourceId, it.targetId, it.kind) }
+        val multiEdgePairs = HashSet<EdgePairKey>().apply {
+            for ((k, v) in baseEdgesByPairGroups) if (v.size > 1) add(k)
+            for ((k, v) in currEdgesByPairGroups) if (v.size > 1) add(k)
+        }
+        val baseEdgesByPair = baseline.edges.associateBy { EdgePairKey(it.sourceId, it.targetId, it.kind) }
+        val currEdgesByPair = current.edges.associateBy { EdgePairKey(it.sourceId, it.targetId, it.kind) }
         val baseEdgesByKey = indexEdgesByUniqueKey(baseline.edges, multiEdgePairs)
         val currEdgesByKey = indexEdgesByUniqueKey(current.edges, multiEdgePairs)
         val currKeyByEdgeRef = java.util.IdentityHashMap<ArcEdge, String>().apply {
@@ -63,7 +67,7 @@ object BlastRadiusDiffer {
         // Callers (edge.sourceId) whose outgoing dependencies changed without direct declaration changes are blast-impacted
         val edgeTouchedNodes = mutableSetOf<String>()
         for ((key, edge) in currEdgesByKey) {
-            val pairKey = "${edge.sourceId}->${edge.targetId}:${edge.kind}"
+            val pairKey = EdgePairKey(edge.sourceId, edge.targetId, edge.kind)
             val matchedInBase = key in baseEdgesByKey || (pairKey !in multiEdgePairs && pairKey in baseEdgesByPair)
             if (!matchedInBase) {
                 if (edge.sourceId !in addedIds && edge.sourceId !in modifiedIds) {
@@ -72,7 +76,7 @@ object BlastRadiusDiffer {
             }
         }
         for ((key, edge) in baseEdgesByKey) {
-            val pairKey = "${edge.sourceId}->${edge.targetId}:${edge.kind}"
+            val pairKey = EdgePairKey(edge.sourceId, edge.targetId, edge.kind)
             val matchedInCurr = key in currEdgesByKey || (pairKey !in multiEdgePairs && pairKey in currEdgesByPair)
             if (!matchedInCurr) {
                 if (edge.sourceId in currNodes && edge.sourceId !in addedIds && edge.sourceId !in modifiedIds) {
@@ -81,7 +85,7 @@ object BlastRadiusDiffer {
             }
         }
 
-        val directChangedSeeds = (addedIds + modifiedIds).toSet()
+        val directChangedSeeds = addedIds + modifiedIds
 
         // Reverse adjacency (target -> incoming edges from callers/dependents)
         val incomingEdgesByTarget = current.edges
@@ -93,9 +97,11 @@ object BlastRadiusDiffer {
         val queue = ArrayDeque<Pair<String, Int>>()
         val visited = mutableSetOf<String>()
 
-        for (seed in (directChangedSeeds + edgeTouchedNodes)) {
-            queue.addLast(seed to 0)
-            visited.add(seed)
+        for (seed in directChangedSeeds) {
+            if (visited.add(seed)) queue.addLast(seed to 0)
+        }
+        for (seed in edgeTouchedNodes) {
+            if (visited.add(seed)) queue.addLast(seed to 0)
         }
         // Also propagate upstream from removed nodes using baseline incoming edges
         val baseIncomingByTarget = baseline.edges
@@ -123,7 +129,7 @@ object BlastRadiusDiffer {
                 val upstreamCaller = inEdge.sourceId
                 if (upstreamCaller !in visited) {
                     visited.add(upstreamCaller)
-                    if (upstreamCaller !in directChangedSeeds && upstreamCaller !in addedIds && upstreamCaller !in modifiedIds) {
+                    if (upstreamCaller !in directChangedSeeds) {
                         blastImpacted.add(upstreamCaller)
                     }
                     queue.addLast(upstreamCaller to (depth + 1))
@@ -147,10 +153,10 @@ object BlastRadiusDiffer {
             mergedNodes.add(ghostRemoved)
         }
 
-        val usedEdgeIds = current.edges.map { it.id }.toMutableSet()
+        val usedEdgeIds = current.edges.mapTo(HashSet(current.edges.size)) { it.id }
         val mergedEdges = mutableListOf<ArcEdge>()
         for (edge in current.edges) {
-            val pairKey = "${edge.sourceId}->${edge.targetId}:${edge.kind}"
+            val pairKey = EdgePairKey(edge.sourceId, edge.targetId, edge.kind)
             val key = currKeyByEdgeRef[edge] ?: edgeBaseKey(edge, multiEdgePairs)
             val baseEdge = baseEdgesByKey[key] ?: if (pairKey !in multiEdgePairs) {
                 baseEdgesByPair[pairKey]
@@ -167,7 +173,7 @@ object BlastRadiusDiffer {
             mergedEdges.add(edge.copy(diffStatus = status))
         }
         for ((key, baseEdge) in baseEdgesByKey) {
-            val pairKey = "${baseEdge.sourceId}->${baseEdge.targetId}:${baseEdge.kind}"
+            val pairKey = EdgePairKey(baseEdge.sourceId, baseEdge.targetId, baseEdge.kind)
             val matchedAsSinglePair = pairKey !in multiEdgePairs && pairKey in currEdgesByPair
             if (key !in currEdgesByKey && !matchedAsSinglePair) {
                 var removedEdgeId = if (baseEdge.id in usedEdgeIds) "removed-${baseEdge.id}" else baseEdge.id
@@ -235,7 +241,7 @@ object BlastRadiusDiffer {
 
     private fun indexEdgesByUniqueKey(
         edges: List<ArcEdge>,
-        multiEdgePairs: Set<String>
+        multiEdgePairs: Set<EdgePairKey>
     ): LinkedHashMap<String, ArcEdge> {
         val map = linkedMapOf<String, ArcEdge>()
         val counts = mutableMapOf<String, Int>()
@@ -249,12 +255,12 @@ object BlastRadiusDiffer {
         return map
     }
 
-    private fun edgeBaseKey(edge: ArcEdge, multiEdgePairs: Set<String>): String {
-        val pairKey = "${edge.sourceId}->${edge.targetId}:${edge.kind}"
-        return if (pairKey in multiEdgePairs) {
-            "$pairKey:${edge.label.orEmpty()}"
+    private fun edgeBaseKey(edge: ArcEdge, multiEdgePairs: Set<EdgePairKey>): String {
+        val pairStr = "${edge.sourceId}->${edge.targetId}:${edge.kind}"
+        return if (EdgePairKey(edge.sourceId, edge.targetId, edge.kind) in multiEdgePairs) {
+            "$pairStr:${edge.label.orEmpty()}"
         } else {
-            pairKey
+            pairStr
         }
     }
 

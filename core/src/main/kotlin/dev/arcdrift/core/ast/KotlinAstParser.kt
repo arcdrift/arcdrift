@@ -46,7 +46,7 @@ object KotlinAstParser {
     )
 
     fun parseKotlinFile(source: String, defaultFileSimpleName: String = "FileKt"): JvmParsedFileAst {
-        val lfSource = source.replace("\r\n", "\n").replace('\r', '\n')
+        val lfSource = if (source.contains('\r')) source.replace("\r\n", "\n").replace('\r', '\n') else source
         val cst = KotlinTreeSitterSupport.parse(lfSource)
         val pkg = readPackageName(cst)
 
@@ -65,7 +65,7 @@ object KotlinAstParser {
             }
         }
 
-        val totalLines = lfSource.lines().size
+        val totalLines = countLinesFast(lfSource)
         val classes = mutableListOf<JvmParsedClassAst>()
 
         val topLevelDecls = namedChildren(cst.root)
@@ -612,5 +612,14 @@ object KotlinAstParser {
             }
         }
         return Triple(receiver, op, selector)
+    }
+
+    private fun countLinesFast(text: String): Int {
+        if (text.isEmpty()) return 1
+        var lines = 1
+        for (i in 0 until text.length) {
+            if (text[i] == '\n') lines++
+        }
+        return lines
     }
 }

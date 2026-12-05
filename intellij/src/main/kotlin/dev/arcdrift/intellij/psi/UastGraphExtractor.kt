@@ -643,11 +643,13 @@ object UastGraphExtractor {
             .filter { it.c4Level == C4Level.L3_COMPONENT }
             .groupBy({ it.label }, { it.id })
 
+        val nodesByParentId = nodesById.values.groupBy { it.parentId }
+
         for ((srcId, targetId, kind) in rawDependencies) {
             val resolvedTargets = when {
                 targetId.endsWith(".*") -> {
                     val pkgPrefix = targetId.removeSuffix(".*")
-                    val pkgMembers = nodesById.values.filter { it.parentId == pkgPrefix }
+                    val pkgMembers = nodesByParentId[pkgPrefix].orEmpty()
                     val refSimples = referencedSimplesBySrcId[srcId]
                     val matchedMembers = if (!refSimples.isNullOrEmpty()) {
                         pkgMembers.filter { it.label in refSimples }

@@ -137,9 +137,10 @@ export async function computeLayeredLayout(
       }
       const comp: ArcNode[] = [];
       const queue: string[] = [n.id];
+      let head = 0;
       visited.add(n.id);
-      while (queue.length > 0) {
-        const curr = queue.shift()!;
+      while (head < queue.length) {
+        const curr = queue[head++];
         const node = nodeById.get(curr);
         if (node) comp.push(node);
         for (const next of adj.get(curr) ?? []) {
@@ -159,11 +160,21 @@ export async function computeLayeredLayout(
     // Sort larger components first for cleaner 2D bin packing, deterministically by first ID
     multiComponents.sort((a, b) => b.length - a.length || a[0].id.localeCompare(b[0].id));
 
-    const componentLayouts = multiComponents.map((comp) => {
-      const compIds = new Set(comp.map((c) => c.id));
-      const compEdges = validEdges.filter((e) => compIds.has(e.sourceId) && compIds.has(e.targetId));
-      return layoutConnectedComponent(comp, compEdges, nodeHeights);
+    const compIndexByNodeId = new Map<string, number>();
+    const edgesByCompIndex: ArcGraph['edges'][] = multiComponents.map(() => []);
+    multiComponents.forEach((comp, idx) => {
+      for (const c of comp) compIndexByNodeId.set(c.id, idx);
     });
+    for (const e of validEdges) {
+      const srcIdx = compIndexByNodeId.get(e.sourceId);
+      if (srcIdx !== undefined && srcIdx === compIndexByNodeId.get(e.targetId)) {
+        edgesByCompIndex[srcIdx].push(e);
+      }
+    }
+
+    const componentLayouts = multiComponents.map((comp, idx) =>
+      layoutConnectedComponent(comp, edgesByCompIndex[idx], nodeHeights)
+    );
 
     const totalArea = componentLayouts.reduce((sum, c) => sum + (c.width + 120) * (c.height + 120), 0);
     const maxCompWidth = componentLayouts.reduce((m, c) => Math.max(m, c.width), 0);

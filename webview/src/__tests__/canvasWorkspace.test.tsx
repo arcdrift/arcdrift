@@ -742,5 +742,36 @@ describe('canvas UI components', () => {
     expect(portNode).toBeDefined();
     expect(portNode?.members.map((m) => m.name)).toEqual(['placeOrder']);
     expect(portNode?.source?.filePath).toBe('src/main/kotlin/com/acme/Service/ServicePort.kt');
+
+    // Verify reduceIncomingIdeMessage caps agentSteps at MAX_AGENT_STEPS (250) while preserving chronological order
+    let agentState: CanvasIncomingState = {
+      graph: sampleGraph,
+      statusToast: '',
+      agentBaseUrl: '',
+      agentModel: '',
+      agentModels: [],
+      agentApiKey: '',
+      agentHasSavedApiKey: false,
+      agentMaxTurns: 25,
+      agentRunning: true,
+      agentSteps: []
+    };
+    for (let i = 1; i <= 265; i++) {
+      agentState = reduceIncomingIdeMessage(agentState, {
+        type: 'AGENT_STEP',
+        step: {
+          kind: 'status',
+          title: `Step ${i}`,
+          detail: `Detail ${i}`,
+          turn: i,
+          maxTurns: 300,
+          done: false,
+          success: true
+        }
+      });
+    }
+    expect(agentState.agentSteps).toHaveLength(250);
+    expect(agentState.agentSteps[0].title).toBe('Step 16');
+    expect(agentState.agentSteps[249].title).toBe('Step 265');
   });
 });

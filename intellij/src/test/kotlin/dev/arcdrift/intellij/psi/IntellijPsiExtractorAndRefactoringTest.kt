@@ -658,6 +658,44 @@ class IntellijPsiExtractorAndRefactoringTest : BasePlatformTestCase() {
             problems.addAll(holder.results.map { it.descriptionTemplate })
             assertTrue("Expected ArcBoundaryInspection to flag forbidden repository reference", problems.isNotEmpty())
 
+            // Verify Kotlin safe-qualified property access (`?.` / KtSafeQualifiedExpression) without KtCallExpression is inspected
+            myFixture.addFileToProject(
+                "src/main/kotlin/com/acme/orders/repository/OrderRepoHelper.kt",
+                """
+                package com.acme.orders.repository
+                object OrderRepoHelper {
+                    const val SECRET_KEY: String = "secret"
+                }
+                """.trimIndent()
+            )
+            val safeQualFile = myFixture.addFileToProject(
+                "src/main/kotlin/com/acme/orders/controller/SafeQualController.kt",
+                """
+                package com.acme.orders.controller
+                class SafeQualController {
+                    fun readKey(): String? {
+                        return com.acme.orders.repository.OrderRepoHelper?.SECRET_KEY
+                    }
+                }
+                """.trimIndent()
+            )
+            val safeHolder = com.intellij.codeInspection.ProblemsHolder(
+                com.intellij.codeInspection.InspectionManager.getInstance(project),
+                safeQualFile,
+                false
+            )
+            val safeVisitor = dev.arcdrift.intellij.inspection.ArcBoundaryInspection().buildVisitor(safeHolder, false)
+            safeQualFile.accept(object : com.intellij.psi.PsiRecursiveElementVisitor() {
+                override fun visitElement(element: com.intellij.psi.PsiElement) {
+                    safeVisitor.visitElement(element)
+                    super.visitElement(element)
+                }
+            })
+            assertTrue(
+                "Expected ArcBoundaryInspection to flag KtSafeQualifiedExpression property access",
+                safeHolder.results.isNotEmpty()
+            )
+
             // Non-JVM file returns EMPTY_VISITOR cleanly and nonexistent spec root returns null
             val plainFile = myFixture.addFileToProject("notes.txt", "plain text")
             val plainHolder = com.intellij.codeInspection.ProblemsHolder(

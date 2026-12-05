@@ -19,7 +19,9 @@ import dev.arcdrift.core.scanner.PolyglotRepoScanner
 import dev.arcdrift.core.codec.ArcMermaidParser
 import dev.arcdrift.core.codec.ArcMermaidSerializer
 import dev.arcdrift.core.model.ArcGraph
+import dev.arcdrift.core.model.ArcNode
 import dev.arcdrift.core.model.BoundaryRule
+import dev.arcdrift.core.model.C4Level
 import dev.arcdrift.core.model.NodeKind
 import dev.arcdrift.core.refactoring.InMemoryGraphRefactoringAdapter
 import dev.arcdrift.core.rules.ArcRuleEngine
@@ -51,6 +53,32 @@ class ArcDriftProjectService(private val project: Project) : Disposable {
     private val refreshSeq = AtomicLong(0)
     private val specFileLock = Any()
     val hasCompletedInitialScan = AtomicBoolean(false)
+
+    data class InspectionIndex(
+        val graph: ArcGraph,
+        val nodeMap: Map<String, ArcNode>,
+        val simpleNameToFqIds: Map<String, List<String>>,
+        val compiledRules: ArcRuleEngine.CompiledRuleSet
+    )
+
+    @Volatile
+    private var cachedInspectionIndex: java.lang.ref.SoftReference<InspectionIndex>? = null
+
+    fun getInspectionIndex(): InspectionIndex {
+        val g = currentGraph
+        val existing = cachedInspectionIndex?.get()
+        if (existing != null && existing.graph === g) return existing
+        val built = InspectionIndex(
+            graph = g,
+            nodeMap = g.nodeMap(),
+            simpleNameToFqIds = g.nodes
+                .filter { it.c4Level == C4Level.L3_COMPONENT }
+                .groupBy({ it.label }, { it.id }),
+            compiledRules = ArcRuleEngine.compileRules(g.rules)
+        )
+        cachedInspectionIndex = java.lang.ref.SoftReference(built)
+        return built
+    }
 
     @Volatile
     var currentGraph: ArcGraph = ArcGraph(projectName = project.name)
@@ -128,7 +156,7 @@ class ArcDriftProjectService(private val project: Project) : Disposable {
         }
     }
 
-    fun scheduleRefreshProjectGraph(delayMs: Int = 120) {
+    fun scheduleRefreshProjectGraph(delayMs: Int = 1200) {
         if (project.isDisposed) return
         refreshAlarm.cancelAllRequests()
         refreshAlarm.addRequest({ if (!project.isDisposed) refreshProjectGraph() }, delayMs)

@@ -45,6 +45,9 @@ class RepoAstCache(
     private val jvmCache = ConcurrentHashMap<String, JvmParsedFileAst>()
     private val tsCache = ConcurrentHashMap<String, TsParsedFileAst>()
     private val pyCache = ConcurrentHashMap<String, PyParsedFileAst>()
+    private val jvmOrder = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val tsOrder = java.util.concurrent.ConcurrentLinkedQueue<String>()
+    private val pyOrder = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val loadedDiskDirs = ConcurrentHashMap.newKeySet<String>()
     private val diskLoadLock = Any()
     private val evictLock = Any()
@@ -65,7 +68,7 @@ class RepoAstCache(
         missCounter.incrementAndGet()
         val parsed = parser()
         evictIfNeeded()
-        jvmCache[key] = parsed
+        if (jvmCache.putIfAbsent(key, parsed) == null) jvmOrder.add(key)
         return parsed
     }
 
@@ -82,7 +85,7 @@ class RepoAstCache(
         missCounter.incrementAndGet()
         val parsed = parser()
         evictIfNeeded()
-        tsCache[key] = parsed
+        if (tsCache.putIfAbsent(key, parsed) == null) tsOrder.add(key)
         return parsed
     }
 
@@ -98,7 +101,7 @@ class RepoAstCache(
         missCounter.incrementAndGet()
         val parsed = parser()
         evictIfNeeded()
-        pyCache[key] = parsed
+        if (pyCache.putIfAbsent(key, parsed) == null) pyOrder.add(key)
         return parsed
     }
 
@@ -121,15 +124,24 @@ class RepoAstCache(
             var remaining = maxEntries - (jvmCache.size + tsCache.size + pyCache.size)
             for ((k, v) in envelope.jvmEntries) {
                 if (remaining <= 0) break
-                if (jvmCache.putIfAbsent(k, v) == null) remaining--
+                if (jvmCache.putIfAbsent(k, v) == null) {
+                    jvmOrder.add(k)
+                    remaining--
+                }
             }
             for ((k, v) in envelope.tsEntries) {
                 if (remaining <= 0) break
-                if (tsCache.putIfAbsent(k, v) == null) remaining--
+                if (tsCache.putIfAbsent(k, v) == null) {
+                    tsOrder.add(k)
+                    remaining--
+                }
             }
             for ((k, v) in envelope.pyEntries) {
                 if (remaining <= 0) break
-                if (pyCache.putIfAbsent(k, v) == null) remaining--
+                if (pyCache.putIfAbsent(k, v) == null) {
+                    pyOrder.add(k)
+                    remaining--
+                }
             }
             loadedDiskDirs.add(canonicalDir)
         }
@@ -166,12 +178,17 @@ class RepoAstCache(
     )
 
     fun clear() {
-        jvmCache.clear()
-        tsCache.clear()
-        pyCache.clear()
-        loadedDiskDirs.clear()
-        hitCounter.set(0)
-        missCounter.set(0)
+        synchronized(evictLock) {
+            jvmCache.clear()
+            tsCache.clear()
+            pyCache.clear()
+            jvmOrder.clear()
+            tsOrder.clear()
+            pyOrder.clear()
+            loadedDiskDirs.clear()
+            hitCounter.set(0)
+            missCounter.set(0)
+        }
     }
 
     private fun evictIfNeeded() {
@@ -180,10 +197,31 @@ class RepoAstCache(
             synchronized(evictLock) {
                 val recheck = jvmCache.size + tsCache.size + pyCache.size
                 if (recheck >= maxEntries) {
-                    jvmCache.clear()
-                    tsCache.clear()
-                    pyCache.clear()
+                    trimOldestQuarter(jvmCache, jvmOrder)
+                    trimOldestQuarter(tsCache, tsOrder)
+                    trimOldestQuarter(pyCache, pyOrder)
                 }
+            }
+        }
+    }
+
+    private fun <V> trimOldestQuarter(
+        map: MutableMap<String, V>,
+        order: java.util.concurrent.ConcurrentLinkedQueue<String>
+    ) {
+        val toRemove = (map.size / 4).coerceAtLeast(if (map.isNotEmpty()) 1 else 0)
+        if (toRemove == 0) return
+        var removed = 0
+        while (removed < toRemove) {
+            val k = order.poll() ?: break
+            if (map.remove(k) != null) removed++
+        }
+        if (removed < toRemove) {
+            val iter = map.keys.iterator()
+            while (iter.hasNext() && removed < toRemove) {
+                iter.next()
+                iter.remove()
+                removed++
             }
         }
     }

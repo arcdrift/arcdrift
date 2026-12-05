@@ -18,6 +18,7 @@ import dev.arcdrift.core.spi.ComplianceCheckSummary
 import dev.arcdrift.mcp.protocol.*
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.*
+import java.util.concurrent.CompletableFuture
 
 /**
  * Bidirectional Model Context Protocol (MCP) Server for ArcDrift.
@@ -317,13 +318,21 @@ class ArcDriftMcpServer(
         val includeContracts = args["includeContracts"].asJsonPrimitiveOrNull()?.booleanOrNull ?: true
         val graph = graphProvider()
 
-        val cycles = TarjanCycleDetector.findCycles(graph)
-        val ruleViolations = ArcRuleEngine.evaluate(graph)
-        val contractViolations = if (includeContracts) {
-            PolyglotContractBridge.linkAndVerify(graph, upstreamManifestProvider(), ignoreProvider()).violations
+        val upstreamManifest = if (includeContracts) upstreamManifestProvider() else null
+        val ignoreConfig = if (includeContracts) ignoreProvider() else null
+        val cyclesFuture = CompletableFuture.supplyAsync { TarjanCycleDetector.findCycles(graph) }
+        val ruleViolationsFuture = CompletableFuture.supplyAsync { ArcRuleEngine.evaluate(graph) }
+        val contractViolationsFuture = if (includeContracts) {
+            CompletableFuture.supplyAsync {
+                PolyglotContractBridge.linkAndVerify(graph, upstreamManifest, ignoreConfig!!).violations
+            }
         } else {
-            emptyList()
+            CompletableFuture.completedFuture(emptyList())
         }
+        CompletableFuture.allOf(cyclesFuture, ruleViolationsFuture, contractViolationsFuture).join()
+        val cycles = cyclesFuture.join()
+        val ruleViolations = ruleViolationsFuture.join()
+        val contractViolations = contractViolationsFuture.join()
 
         val passed = cycles.isEmpty() && ruleViolations.isEmpty() && contractViolations.isEmpty()
         ArcDriftSpiLoader.recordComplianceCheck(

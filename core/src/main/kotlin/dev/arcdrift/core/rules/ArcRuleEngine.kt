@@ -26,6 +26,99 @@ data class RuleViolation(
  */
 object ArcRuleEngine {
 
+    class CompiledRuleSet private constructor(
+        private val entries: List<Triple<BoundaryRule, CompiledPattern, CompiledPattern>>
+    ) {
+        companion object {
+            internal fun from(rules: List<BoundaryRule>): CompiledRuleSet =
+                CompiledRuleSet(rules.map { Triple(it, compilePattern(it.fromPattern), compilePattern(it.toPattern)) })
+        }
+        internal fun isEmpty(): Boolean = entries.isEmpty()
+        internal fun evaluateEdge(
+            nodeMap: Map<String, ArcNode>,
+            sourceId: String,
+            targetId: String,
+            edgeId: String
+        ): List<RuleViolation> {
+            if (entries.isEmpty()) return emptyList()
+            val srcNode = nodeMap[sourceId]
+            val tgtNode = nodeMap[targetId]
+            val violations = mutableListOf<RuleViolation>()
+            for ((rule, fromMatcher, toMatcher) in entries) {
+                if (!matchesNode(sourceId, srcNode, nodeMap, fromMatcher)) continue
+                when (rule.policy) {
+                    RulePolicy.FORBIDDEN -> {
+                        if (matchesNode(targetId, tgtNode, nodeMap, toMatcher)) {
+                            violations.add(
+                                RuleViolation(
+                                    ruleId = rule.id,
+                                    ruleName = rule.name,
+                                    policy = rule.policy,
+                                    sourceNodeId = sourceId,
+                                    targetNodeId = targetId,
+                                    offendingEdgeId = edgeId,
+                                    sourceFilePath = srcNode?.source?.filePath,
+                                    sourceLine = srcNode?.source?.startLine,
+                                    message = "Rule '${rule.name}' (${rule.id}) violated: '$sourceId' must not depend on '$targetId'. ${rule.rationale}".trim(),
+                                    remediationHint = "Remove direct dependency from '${sourceId.substringAfterLast('.')}' to '${targetId.substringAfterLast('.')}' or route through an application service / domain port interface."
+                                )
+                            )
+                        }
+                    }
+                    RulePolicy.MUST_DEPEND_VIA_INTERFACE -> {
+                        if (matchesNode(targetId, tgtNode, nodeMap, toMatcher) && tgtNode?.kind != NodeKind.INTERFACE) {
+                            violations.add(
+                                RuleViolation(
+                                    ruleId = rule.id,
+                                    ruleName = rule.name,
+                                    policy = rule.policy,
+                                    sourceNodeId = sourceId,
+                                    targetNodeId = targetId,
+                                    offendingEdgeId = edgeId,
+                                    sourceFilePath = srcNode?.source?.filePath,
+                                    sourceLine = srcNode?.source?.startLine,
+                                    message = "Rule '${rule.name}' (${rule.id}) violated: '$sourceId' depends on concrete type '$targetId' instead of an interface. ${rule.rationale}".trim(),
+                                    remediationHint = "Use `execute_deterministic_refactoring(EXTRACT_INTERFACE)` on '$targetId' and depend on the extracted interface."
+                                )
+                            )
+                        }
+                    }
+                    RulePolicy.ALLOWED_ONLY -> {
+                        val targetAllowed = matchesNode(targetId, tgtNode, nodeMap, toMatcher) ||
+                            matchesNode(targetId, tgtNode, nodeMap, fromMatcher)
+                        if (!targetAllowed) {
+                            violations.add(
+                                RuleViolation(
+                                    ruleId = rule.id,
+                                    ruleName = rule.name,
+                                    policy = rule.policy,
+                                    sourceNodeId = sourceId,
+                                    targetNodeId = targetId,
+                                    offendingEdgeId = edgeId,
+                                    sourceFilePath = srcNode?.source?.filePath,
+                                    sourceLine = srcNode?.source?.startLine,
+                                    message = "Rule '${rule.name}' (${rule.id}) violated: '$sourceId' is only allowed to depend on '${rule.toPattern}', but depends on '$targetId'. ${rule.rationale}".trim(),
+                                    remediationHint = "Remove unauthorized dependency on '$targetId'."
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            return violations
+        }
+    }
+
+    fun compileRules(rules: List<BoundaryRule>): CompiledRuleSet = CompiledRuleSet.from(rules)
+
+    fun evaluateSingleEdge(
+        compiledRules: CompiledRuleSet,
+        nodeMap: Map<String, ArcNode>,
+        sourceId: String,
+        targetId: String,
+        edgeId: String = "inspection-check"
+    ): List<RuleViolation> = compiledRules.evaluateEdge(nodeMap, sourceId, targetId, edgeId)
+
     fun evaluate(graph: ArcGraph, extraRules: List<BoundaryRule> = emptyList()): List<RuleViolation> {
         val rules = (graph.rules + extraRules).distinctBy { it.id }
         if (rules.isEmpty()) return emptyList()
@@ -53,46 +146,26 @@ object ArcRuleEngine {
             }
         }
 
+        val edgesBySource = structuralEdges.groupBy { it.sourceId }
+        val matchingIdsByPattern = HashMap<String, Set<String>>()
+        fun matchingIdsFor(pattern: String): Set<String> =
+            matchingIdsByPattern.getOrPut(pattern.trim()) {
+                val compiled = compilePattern(pattern)
+                allEndpointIds.filterTo(LinkedHashSet()) { id ->
+                    matchesNode(id, nodeMap[id], nodeMap, compiled)
+                }
+            }
+
         for (rule in rules) {
-            val fromMatcher = compilePattern(rule.fromPattern)
-            val toMatcher = compilePattern(rule.toPattern)
-            val fromMatchingIds = allEndpointIds.filterTo(HashSet()) { id ->
-                matchesNode(id, nodeMap[id], nodeMap, fromMatcher)
-            }
-            val toMatchingIds = allEndpointIds.filterTo(HashSet()) { id ->
-                matchesNode(id, nodeMap[id], nodeMap, toMatcher)
-            }
+            val fromMatchingIds = matchingIdsFor(rule.fromPattern)
+            val toMatchingIds = matchingIdsFor(rule.toPattern)
 
             when (rule.policy) {
                 RulePolicy.FORBIDDEN -> {
-                    for (edge in structuralEdges) {
-                        if (edge.sourceId in fromMatchingIds && edge.targetId in toMatchingIds) {
-                            val srcNode = nodeMap[edge.sourceId]
-                            violations.add(
-                                RuleViolation(
-                                    ruleId = rule.id,
-                                    ruleName = rule.name,
-                                    policy = rule.policy,
-                                    sourceNodeId = edge.sourceId,
-                                    targetNodeId = edge.targetId,
-                                    offendingEdgeId = edge.id,
-                                    sourceFilePath = srcNode?.source?.filePath,
-                                    sourceLine = srcNode?.source?.startLine,
-                                    message = "Rule '${rule.name}' (${rule.id}) violated: '${edge.sourceId}' must not depend on '${edge.targetId}'. ${rule.rationale}".trim(),
-                                    remediationHint = "Remove direct dependency from '${edge.sourceId.substringAfterLast('.')}' to '${edge.targetId.substringAfterLast('.')}' or route through an application service / domain port interface."
-                                )
-                            )
-                        }
-                    }
-                }
-
-                RulePolicy.MUST_DEPEND_VIA_INTERFACE -> {
-                    for (edge in structuralEdges) {
-                        if (edge.sourceId in fromMatchingIds && edge.targetId in toMatchingIds) {
-                            val srcNode = nodeMap[edge.sourceId]
-                            val tgtNode = nodeMap[edge.targetId]
-                            val isTargetInterface = tgtNode?.kind == NodeKind.INTERFACE
-                            if (!isTargetInterface) {
+                    for (srcId in fromMatchingIds) {
+                        val srcNode = nodeMap[srcId]
+                        for (edge in edgesBySource[srcId].orEmpty()) {
+                            if (edge.targetId in toMatchingIds) {
                                 violations.add(
                                     RuleViolation(
                                         ruleId = rule.id,
@@ -103,8 +176,8 @@ object ArcRuleEngine {
                                         offendingEdgeId = edge.id,
                                         sourceFilePath = srcNode?.source?.filePath,
                                         sourceLine = srcNode?.source?.startLine,
-                                        message = "Rule '${rule.name}' (${rule.id}) violated: '${edge.sourceId}' depends on concrete type '${edge.targetId}' instead of an interface. ${rule.rationale}".trim(),
-                                        remediationHint = "Use `execute_deterministic_refactoring(EXTRACT_INTERFACE)` on '${edge.targetId}' and depend on the extracted interface."
+                                        message = "Rule '${rule.name}' (${rule.id}) violated: '${edge.sourceId}' must not depend on '${edge.targetId}'. ${rule.rationale}".trim(),
+                                        remediationHint = "Remove direct dependency from '${edge.sourceId.substringAfterLast('.')}' to '${edge.targetId.substringAfterLast('.')}' or route through an application service / domain port interface."
                                     )
                                 )
                             }
@@ -112,13 +185,41 @@ object ArcRuleEngine {
                     }
                 }
 
+                RulePolicy.MUST_DEPEND_VIA_INTERFACE -> {
+                    for (srcId in fromMatchingIds) {
+                        val srcNode = nodeMap[srcId]
+                        for (edge in edgesBySource[srcId].orEmpty()) {
+                            if (edge.targetId in toMatchingIds) {
+                                val tgtNode = nodeMap[edge.targetId]
+                                val isTargetInterface = tgtNode?.kind == NodeKind.INTERFACE
+                                if (!isTargetInterface) {
+                                    violations.add(
+                                        RuleViolation(
+                                            ruleId = rule.id,
+                                            ruleName = rule.name,
+                                            policy = rule.policy,
+                                            sourceNodeId = edge.sourceId,
+                                            targetNodeId = edge.targetId,
+                                            offendingEdgeId = edge.id,
+                                            sourceFilePath = srcNode?.source?.filePath,
+                                            sourceLine = srcNode?.source?.startLine,
+                                            message = "Rule '${rule.name}' (${rule.id}) violated: '${edge.sourceId}' depends on concrete type '${edge.targetId}' instead of an interface. ${rule.rationale}".trim(),
+                                            remediationHint = "Use `execute_deterministic_refactoring(EXTRACT_INTERFACE)` on '${edge.targetId}' and depend on the extracted interface."
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
                 RulePolicy.ALLOWED_ONLY -> {
                     // Any outgoing edge from a node matching `fromPattern` must target a node matching `toPattern` (or stay within `fromPattern`)
-                    for (edge in structuralEdges) {
-                        if (edge.sourceId in fromMatchingIds) {
+                    for (srcId in fromMatchingIds) {
+                        val srcNode = nodeMap[srcId]
+                        for (edge in edgesBySource[srcId].orEmpty()) {
                             val targetAllowed = edge.targetId in toMatchingIds || edge.targetId in fromMatchingIds
                             if (!targetAllowed) {
-                                val srcNode = nodeMap[edge.sourceId]
                                 violations.add(
                                     RuleViolation(
                                         ruleId = rule.id,
@@ -221,11 +322,11 @@ object ArcRuleEngine {
     }
 
     private data class CompiledPattern(
-        val regex: Regex,
+        val regex: Regex?,
         val isUnqualifiedSimplePattern: Boolean,
         val linearMatcher: ((String) -> Boolean)? = null
     ) {
-        fun matches(input: String): Boolean = linearMatcher?.invoke(input) ?: regex.matches(input)
+        fun matches(input: String): Boolean = linearMatcher?.invoke(input) ?: regex!!.matches(input)
     }
 
     private fun matchesNode(
@@ -245,6 +346,13 @@ object ArcRuleEngine {
                 if (compiled.matches(parentId)) return true
                 parentId = nodeMap[parentId]?.parentId
             }
+        } else {
+            val visitedParents = mutableSetOf(nodeId)
+            var parentId: String? = nodeId.substringBeforeLast('.', "").ifEmpty { null }
+            while (parentId != null && visitedParents.add(parentId)) {
+                if (compiled.matches(parentId)) return true
+                parentId = nodeMap[parentId]?.parentId
+            }
         }
         return false
     }
@@ -252,8 +360,8 @@ object ArcRuleEngine {
     private fun compilePattern(glob: String): CompiledPattern {
         val raw = glob.trim()
         val isSimple = !raw.contains('.') && !raw.startsWith("@")
-        val regex = patternToRegex(raw)
         val linear = if (countWildcards(raw) > 2) buildLinearDotMatcher(raw) else null
+        val regex = if (linear == null) patternToRegex(raw) else null
         return CompiledPattern(regex, isSimple, linear)
     }
 
@@ -297,9 +405,6 @@ object ArcRuleEngine {
         if (normalized.isEmpty() || normalized == "*" || normalized == "**") return { true }
 
         val tokens = mutableListOf<DotToken>()
-        if (optionalLeadingPrefix) {
-            tokens.add(DotToken.DotDot) // handled below via prefix check, or use DotDot-like optional prefix
-        }
         var i = 0
         while (i < normalized.length) {
             when (val c = normalized[i]) {
@@ -324,46 +429,37 @@ object ArcRuleEngine {
             }
             i++
         }
-        val coreTokens = if (optionalLeadingPrefix) tokens.drop(1) else tokens
 
-        fun matchLinear(text: String): Boolean {
-            // Build NFA state count where DotDot has 2 states: matched '.' (can advance) or inside '.*.'
-            val starts = mutableListOf(0)
-            if (optionalLeadingPrefix) {
-                for (k in text.indices) {
-                    if (text[k] == '.') starts.add(k + 1)
-                }
-            }
-            val ends = mutableListOf(text.length)
-            if (optionalTrailingSuffix) {
-                for (k in text.indices) {
-                    if (text[k] == '.') ends.add(k)
-                }
-            }
-            for (s in starts) {
-                for (e in ends) {
-                    if (s <= e && matchWithDotDotNfa(coreTokens, text, s, e)) return true
-                }
-            }
-            return false
-        }
+        fun matchLinear(text: String): Boolean =
+            matchWithDotDotNfa(tokens, text, optionalLeadingPrefix, optionalTrailingSuffix)
         return ::matchLinear
     }
 
-    private fun matchWithDotDotNfa(tokens: List<DotToken>, text: String, start: Int, end: Int): Boolean {
+    private fun matchWithDotDotNfa(
+        tokens: List<DotToken>,
+        text: String,
+        optionalLeadingPrefix: Boolean,
+        optionalTrailingSuffix: Boolean
+    ): Boolean {
         val m = tokens.size
+        val n = text.length
         var dp = BooleanArray(m + 1)
+        var next = BooleanArray(m + 1)
         var inDotDot = BooleanArray(m)
+        var nextInDotDot = BooleanArray(m)
+
         dp[0] = true
         for (j in 0 until m) {
             if (tokens[j] == DotToken.StarNonDot || tokens[j] == DotToken.AnyStar) {
                 dp[j + 1] = dp[j]
             }
         }
-        for (pos in start until end) {
+        if (optionalTrailingSuffix && dp[m] && (n == 0 || text[0] == '.')) return true
+
+        for (pos in 0 until n) {
             val ch = text[pos]
-            val next = BooleanArray(m + 1)
-            val nextInDotDot = BooleanArray(m)
+            next.fill(false)
+            nextInDotDot.fill(false)
             for (j in 0 until m) {
                 when (val tok = tokens[j]) {
                     is DotToken.Literal -> if (dp[j] && ch.equals(tok.ch, ignoreCase = true)) next[j + 1] = true
@@ -386,22 +482,32 @@ object ArcRuleEngine {
                     }
                 }
             }
+            // If leading `*.` is optional, a new match of `tokens` may start right after any `.`
+            if (optionalLeadingPrefix && ch == '.') {
+                next[0] = true
+            }
             // Epsilon closure for StarNonDot / AnyStar
             for (j in 0 until m) {
                 if (tokens[j] == DotToken.StarNonDot || tokens[j] == DotToken.AnyStar) {
                     if (next[j]) next[j + 1] = true
                 }
             }
-            dp = next
-            inDotDot = nextInDotDot
+            if (optionalTrailingSuffix && next[m] && (pos + 1 == n || text[pos + 1] == '.')) {
+                return true
+            }
+            val tmpDp = dp; dp = next; next = tmpDp
+            val tmpDot = inDotDot; inDotDot = nextInDotDot; nextInDotDot = tmpDot
         }
         return dp[m]
     }
 
+    private val tripleStarRegex = Regex("\\*{3,}")
+    private val tripleDotRegex = Regex("\\.{3,}")
+
     private fun collapseWildcards(input: String): String {
         return input
-            .replace(Regex("\\*{3,}"), "**")
-            .replace(Regex("\\.{3,}"), "..")
+            .replace(tripleStarRegex, "**")
+            .replace(tripleDotRegex, "..")
     }
 
     internal fun patternToRegex(glob: String): Regex {

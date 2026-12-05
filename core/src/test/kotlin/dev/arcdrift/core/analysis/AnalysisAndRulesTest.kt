@@ -376,4 +376,60 @@ class AnalysisAndRulesTest {
         assertTrue(contractEdges.any { it.label == "GET /orders" && it.diffStatus == DiffStatus.UNCHANGED })
         assertTrue(contractEdges.any { it.label == "POST /orders" && it.diffStatus == DiffStatus.REMOVED })
     }
+
+    @Test
+    fun `linear dot-glob NFA matches regex on multi-wildcard patterns and evaluateSingleEdge handles unindexed parentId fallback`() {
+        val patterns = listOf(
+            "*.a..b.*",
+            "..a..b..",
+            "com..*.service..*",
+            "*..orders.*.repo..*",
+            "a.*.b.*.*",
+            "*.foo*bar..baz.*"
+        )
+        val candidates = listOf(
+            "a.b",
+            "x.a.b.y",
+            "x.a.mid1.mid2.b.y",
+            "com.acme.orders.service.OrderService",
+            "com.acme.orders.v2.repo.OrderRepo",
+            "a.x.b.y.z",
+            "a.x.y.b.z.w",
+            "org.foo123bar.deep.baz.Impl",
+            "org.foo.bar.baz"
+        )
+        for (pattern in patterns) {
+            val regex = ArcRuleEngine.patternToRegex(pattern)
+            val compiled = ArcRuleEngine.compileRules(
+                listOf(BoundaryRule("r-$pattern", "R", pattern, "*", RulePolicy.FORBIDDEN))
+            )
+            for (candidate in candidates) {
+                val expected = regex.matches(candidate)
+                val violations = ArcRuleEngine.evaluateSingleEdge(
+                    compiledRules = compiled,
+                    nodeMap = emptyMap(),
+                    sourceId = candidate,
+                    targetId = "target.Node"
+                )
+                assertEquals(
+                    expected,
+                    violations.isNotEmpty(),
+                    "Mismatch for pattern='$pattern' candidate='$candidate'"
+                )
+            }
+        }
+
+        // Unindexed nodes (`node == null`) fall back to package prefix parent matching
+        val packageRule = ArcRuleEngine.compileRules(
+            listOf(BoundaryRule("pkg-rule", "Pkg", "com.acme.api", "com.acme.db", RulePolicy.FORBIDDEN))
+        )
+        val unindexedViolations = ArcRuleEngine.evaluateSingleEdge(
+            compiledRules = packageRule,
+            nodeMap = emptyMap(),
+            sourceId = "com.acme.api.NewController",
+            targetId = "com.acme.db.NewRepo"
+        )
+        assertEquals(1, unindexedViolations.size)
+        assertEquals("pkg-rule", unindexedViolations.first().ruleId)
+    }
 }

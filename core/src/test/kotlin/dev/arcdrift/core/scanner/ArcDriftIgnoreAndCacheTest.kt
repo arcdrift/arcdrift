@@ -298,6 +298,40 @@ class ArcDriftIgnoreAndCacheTest {
     }
 
     @Test
+    fun `clear resets eviction queues and disk-loaded entries participate in bounded eviction`(@TempDir cacheDir: File) {
+        val cache = RepoAstCache(maxEntries = 3)
+        fun emptyTs() = dev.arcdrift.core.ast.TsParsedFileAst(
+            importPaths = emptyList(),
+            types = emptyMap(),
+            contracts = emptyList(),
+            sdkMethods = emptyMap(),
+            sdkCalls = emptyList()
+        )
+        repeat(4) { idx ->
+            cache.getOrParseTs(isTsx = false, source = "export const before$idx = $idx;") { emptyTs() }
+        }
+        assertTrue(cache.stats().entries <= 3)
+
+        cache.clear()
+        assertEquals(0, cache.stats().entries)
+
+        repeat(4) { idx ->
+            cache.getOrParseTs(isTsx = false, source = "export const after$idx = $idx;") { emptyTs() }
+        }
+        assertTrue(cache.stats().entries <= 3)
+
+        cache.saveToDisk(cacheDir)
+        val reloaded = RepoAstCache(maxEntries = 3)
+        reloaded.loadFromDisk(cacheDir)
+        assertTrue(reloaded.stats().entries in 1..3)
+
+        repeat(4) { idx ->
+            reloaded.getOrParseTs(isTsx = false, source = "export const extra$idx = $idx;") { emptyTs() }
+        }
+        assertTrue(reloaded.stats().entries <= 3)
+    }
+
+    @Test
     fun `parallel multi-core scanning across 20 polyglot files is byte-for-byte deterministic across cold, warm, and concurrent runs`(@TempDir tempDir: File) {
         // Generate 20 polyglot files (> PARALLEL_SCAN_THRESHOLD = 8) across Kotlin, Java, TS, TSX, Python
         for (i in 1..6) {

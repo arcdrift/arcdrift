@@ -27,6 +27,12 @@ object SpringHiltSemanticEnricher {
     private val LISTENER_ANNOTATIONS = setOf(
         "KafkaListener", "RabbitListener", "SqsListener", "EventListener"
     )
+    private val POST_METHOD_REGEX = Regex("""\bPOST\b""")
+    private val PUT_METHOD_REGEX = Regex("""\bPUT\b""")
+    private val DELETE_METHOD_REGEX = Regex("""\bDELETE\b""")
+    private val PATCH_METHOD_REGEX = Regex("""\bPATCH\b""")
+    private val COLLAPSE_SLASHES_REGEX = Regex("/+")
+
     private val ROUTE_ANNOTATIONS = mapOf(
         "GetMapping" to "GET",
         "PostMapping" to "POST",
@@ -110,10 +116,10 @@ object SpringHiltSemanticEnricher {
                 val httpVerb = if (shortName == "RequestMapping") {
                     val rawText = (ann.findAttributeValue("method")?.asRenderString() ?: "").uppercase()
                     when {
-                        Regex("""\bPOST\b""").containsMatchIn(rawText) -> "POST"
-                        Regex("""\bPUT\b""").containsMatchIn(rawText) -> "PUT"
-                        Regex("""\bDELETE\b""").containsMatchIn(rawText) -> "DELETE"
-                        Regex("""\bPATCH\b""").containsMatchIn(rawText) -> "PATCH"
+                        POST_METHOD_REGEX.containsMatchIn(rawText) -> "POST"
+                        PUT_METHOD_REGEX.containsMatchIn(rawText) -> "PUT"
+                        DELETE_METHOD_REGEX.containsMatchIn(rawText) -> "DELETE"
+                        PATCH_METHOD_REGEX.containsMatchIn(rawText) -> "PATCH"
                         else -> "GET"
                     }
                 } else {
@@ -121,7 +127,7 @@ object SpringHiltSemanticEnricher {
                 }
                 val subPath = extractAnnotationPath(ann)
                 val fullPath = ("/$baseMapping/$subPath")
-                    .replace(Regex("/+"), "/")
+                    .replace(COLLAPSE_SLASHES_REGEX, "/")
                     .let { if (it.length > 1) it.trimEnd('/') else it }
                 val ktPsiReturnType = (method.sourcePsi as? org.jetbrains.kotlin.psi.KtNamedFunction)?.typeReference?.text
                 val rawReturnType = method.returnType?.presentableText?.takeIf {

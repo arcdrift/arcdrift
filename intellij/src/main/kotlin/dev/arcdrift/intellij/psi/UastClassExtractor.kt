@@ -36,10 +36,17 @@ internal object UastClassExtractor {
         val kind = SpringHiltSemanticEnricher.classifyNodeKind(uClass, stereotypes)
         val contracts = SpringHiltSemanticEnricher.extractRestContracts(uClass, dtoFieldsBySimpleName, candidateRequestDtosOut)
 
+        val seenDeps = HashSet<Pair<String, String>>()
+        fun addDep(targetFq: String, edgeKind: String) {
+            if (targetFq.isNotEmpty() && seenDeps.add(targetFq to edgeKind)) {
+                rawDependencies.add(Triple(fqName, targetFq, edgeKind))
+            }
+        }
+
         val members = mutableListOf<MemberSignature>()
         for (field in uClass.fields) {
             val fieldTypeFq = field.type.canonicalText.substringBefore('<')
-            rawDependencies.add(Triple(fqName, fieldTypeFq, EdgeKind.DEPENDS_ON))
+            addDep(fieldTypeFq, EdgeKind.DEPENDS_ON)
             members.add(
                 MemberSignature(
                     name = field.name,
@@ -61,10 +68,10 @@ internal object UastClassExtractor {
             }
             for (param in method.uastParameters) {
                 val paramTypeFq = param.type.canonicalText.substringBefore('<')
-                rawDependencies.add(Triple(fqName, paramTypeFq, EdgeKind.DEPENDS_ON))
+                addDep(paramTypeFq, EdgeKind.DEPENDS_ON)
             }
             method.returnType?.canonicalText?.substringBefore('<')?.let { retFq ->
-                rawDependencies.add(Triple(fqName, retFq, EdgeKind.DEPENDS_ON))
+                addDep(retFq, EdgeKind.DEPENDS_ON)
             }
 
             method.uastBody?.accept(object : AbstractUastVisitor() {
@@ -75,36 +82,35 @@ internal object UastClassExtractor {
                         ?: runPsiSafely { PsiTypesUtil.getPsiClass(node.returnType)?.qualifiedName }.getOrNull()
                         ?: fallbackCallee?.takeIf { it.isNotEmpty() && it[0].isUpperCase() }
                     if (targetClassFq != null) {
-                        rawDependencies.add(Triple(fqName, targetClassFq, EdgeKind.DEPENDS_ON))
+                        addDep(targetClassFq, EdgeKind.DEPENDS_ON)
                     }
                     return false
                 }
 
                 override fun visitQualifiedReferenceExpression(node: UQualifiedReferenceExpression): Boolean {
                     val resolved = runPsiSafely { node.resolve() }.getOrNull()
-                    val fallbackQual = node.asRenderString().substringBefore('(').trim()
                     val targetClassFq = when (resolved) {
                         is PsiClass -> resolved.qualifiedName
                         is PsiMember -> resolved.containingClass?.qualifiedName
                         else -> runPsiSafely { PsiTypesUtil.getPsiClass(node.getExpressionType())?.qualifiedName }.getOrNull()
-                            ?: fallbackQual.takeIf { it.isNotEmpty() }
+                            ?: node.asRenderString().substringBefore('(').trim().takeIf { it.isNotEmpty() }
                     }
                     if (targetClassFq != null) {
-                        rawDependencies.add(Triple(fqName, targetClassFq, EdgeKind.DEPENDS_ON))
+                        addDep(targetClassFq, EdgeKind.DEPENDS_ON)
                     }
                     return false
                 }
 
                 override fun visitSimpleNameReferenceExpression(node: USimpleNameReferenceExpression): Boolean {
-                    val resolved = runPsiSafely { node.resolve() }.getOrNull()
                     val ident = node.identifier
+                    val resolved = runPsiSafely { node.resolve() }.getOrNull()
                     val targetClassFq = when (resolved) {
                         is PsiClass -> resolved.qualifiedName
                         is PsiMember -> resolved.containingClass?.qualifiedName
                         else -> ident.takeIf { it.isNotEmpty() && it[0].isUpperCase() }
                     }
                     if (targetClassFq != null) {
-                        rawDependencies.add(Triple(fqName, targetClassFq, EdgeKind.DEPENDS_ON))
+                        addDep(targetClassFq, EdgeKind.DEPENDS_ON)
                     }
                     return false
                 }
@@ -113,11 +119,11 @@ internal object UastClassExtractor {
 
         for (superType in uClass.uastSuperTypes) {
             val superFq = superType.type.canonicalText.substringBefore('<')
-            rawDependencies.add(Triple(fqName, superFq, EdgeKind.IMPLEMENTS))
+            addDep(superFq, EdgeKind.IMPLEMENTS)
         }
 
         for (imp in fileImports) {
-            rawDependencies.add(Triple(fqName, imp, EdgeKind.DEPENDS_ON))
+            addDep(imp, EdgeKind.DEPENDS_ON)
         }
 
         if (fqName in nodesById) {

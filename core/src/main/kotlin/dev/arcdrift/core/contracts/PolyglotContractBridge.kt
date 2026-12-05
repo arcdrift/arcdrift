@@ -184,17 +184,20 @@ object PolyglotContractBridge {
         var edgeCounter = 1
         var violationCounter = 1
 
-        val producersByProtoAndKey = producers.groupBy { (_, prodContract) ->
-            prodContract.protocol.lowercase() to normalizeEndpointKey(prodContract.protocol, prodContract.pathOrTopic)
+        val indexedProducers = producers.map { (prodNode, prodContract) ->
+            val normPath = normalizeEndpointKey(prodContract.protocol, prodContract.pathOrTopic)
+            val segs = normPath.trim('/').split('/').filter { it.isNotEmpty() }
+            val leaf = segs.lastOrNull { it != "{param}" }
+            IndexedProducer(prodNode, prodContract, normPath, segs, leaf)
+        }
+        val indexedProducersByProto = indexedProducers.groupBy { it.contract.protocol.lowercase() }
+        val producersByProtoAndPath = indexedProducersByProto.mapValues { (_, list) ->
+            list.groupBy { it.normPath }
         }
         val edgeIndexByKey = linkedMapOf<String, Int>()
-        linkedEdges.forEachIndexed { idx, edge ->
-            edgeIndexByKey.putIfAbsent("${edge.sourceId}->${edge.targetId}:${edge.kind}", idx)
-        }
 
-        val hasCustomManagementProducer = producers.any { (_, prod) ->
-            val p = normalizeEndpointKey(prod.protocol, prod.pathOrTopic)
-            p.startsWith("/management/") || p.startsWith("/actuator/")
+        val hasCustomManagementProducer = indexedProducers.any {
+            it.normPath.startsWith("/management/") || it.normPath.startsWith("/actuator/")
         }
 
         for ((consumerNode, consumerContract) in consumers) {
@@ -204,14 +207,18 @@ object PolyglotContractBridge {
             ) {
                 continue
             }
-            val matchingProducers = producersByProtoAndKey[consumerContract.protocol.lowercase() to normConsumerPath]
+            val matchingProducers = producersByProtoAndPath[consumerContract.protocol.lowercase()]
+                ?.get(normConsumerPath)
                 .orEmpty()
-                .filter { (_, prodContract) ->
-                    methodsCompatible(prodContract.methodOrAction, consumerContract.methodOrAction)
-                }
+                .filter { methodsCompatible(it.contract.methodOrAction, consumerContract.methodOrAction) }
+                .map { it.node to it.contract }
 
             if (matchingProducers.isEmpty()) {
-                val candidateProducer = findCandidateRouteMismatchProducer(consumerContract, normConsumerPath, producers)
+                val candidateProducer = findCandidateRouteMismatchProducer(
+                    consumerContract,
+                    normConsumerPath,
+                    indexedProducersByProto[consumerContract.protocol.lowercase()].orEmpty()
+                )
                 if (candidateProducer != null) {
                     val (producerNode, producerContract) = candidateProducer
                     val msg = "Route contract mismatch: '${consumerNode.label}' calls '${consumerContract.methodOrAction} ${consumerContract.pathOrTopic}', but '${producerNode.label}' exposes '${producerContract.methodOrAction} ${producerContract.pathOrTopic}'."
@@ -485,50 +492,63 @@ object PolyglotContractBridge {
         return sb.toString()
     }
 
+    private data class IndexedProducer(
+        val node: ArcNode,
+        val contract: ContractEndpoint,
+        val normPath: String,
+        val segments: List<String>,
+        val leaf: String?
+    )
+
     private fun findCandidateRouteMismatchProducer(
         consumerContract: ContractEndpoint,
         normConsumerPath: String,
-        producers: List<Pair<ArcNode, ContractEndpoint>>
+        sameProtocolProducers: List<IndexedProducer>
     ): Pair<ArcNode, ContractEndpoint>? {
         val consumerSegments = normConsumerPath.trim('/').split('/').filter { it.isNotEmpty() }
-        val compatible = producers.filter { (_, prod) ->
-            prod.protocol.equals(consumerContract.protocol, ignoreCase = true) &&
-                methodsCompatible(prod.methodOrAction, consumerContract.methodOrAction)
+        val compatible = sameProtocolProducers.filter {
+            methodsCompatible(it.contract.methodOrAction, consumerContract.methodOrAction)
         }
         if (compatible.isEmpty()) return null
 
-        return compatible
-            .map { pair ->
-                val prodSegments = normalizeEndpointKey(pair.second.protocol, pair.second.pathOrTopic)
-                    .trim('/')
-                    .split('/')
-                    .filter { it.isNotEmpty() }
-                val consDto = consumerContract.responseDto
-                val prodDto = pair.second.responseDto
-                val sameDto = !consDto.isNullOrEmpty() &&
-                    !prodDto.isNullOrEmpty() &&
-                    (consDto.equals(prodDto, ignoreCase = true) ||
-                        typesCompatible(prodDto, consDto))
-                val sameLength = prodSegments.size == consumerSegments.size && prodSegments.isNotEmpty()
-                val sharedSegments = prodSegments.zip(consumerSegments).count { (a, b) -> a == b }
-                val prodLeaf = prodSegments.lastOrNull { it != "{param}" }
-                val consLeaf = consumerSegments.lastOrNull { it != "{param}" }
-                val leafMatches = prodLeaf != null && consLeaf != null &&
-                    (prodLeaf == consLeaf ||
-                        prodLeaf.removeSuffix("s") == consLeaf.removeSuffix("s") ||
-                        (sameLength &&
-                            prodLeaf.length >= 5 &&
-                            consLeaf.length >= 5 &&
-                            prodLeaf.commonPrefixWith(consLeaf).length >= maxOf(prodLeaf.length, consLeaf.length) - 1))
-                val score = (if (sameDto) 10 else 0) +
-                    (if (sameLength) 4 else 0) +
-                    (sharedSegments * 2) +
-                    (if (leafMatches) 6 else 0)
-                Triple(pair, score, sameDto || leafMatches)
+        val consDto = consumerContract.responseDto
+        val consLeaf = consumerSegments.lastOrNull { it != "{param}" }
+        var bestPair: Pair<ArcNode, ContractEndpoint>? = null
+        var bestScore = Int.MIN_VALUE
+
+        for (entry in compatible) {
+            val prodSegments = entry.segments
+            val prodDto = entry.contract.responseDto
+            val sameDto = !consDto.isNullOrEmpty() &&
+                !prodDto.isNullOrEmpty() &&
+                (consDto.equals(prodDto, ignoreCase = true) ||
+                    typesCompatible(prodDto, consDto))
+            val sameLength = prodSegments.size == consumerSegments.size && prodSegments.isNotEmpty()
+            var sharedSegments = 0
+            val minLen = minOf(prodSegments.size, consumerSegments.size)
+            for (i in 0 until minLen) {
+                if (prodSegments[i] == consumerSegments[i]) sharedSegments++
             }
-            .filter { (_, score, hasDomainMatch) -> hasDomainMatch && score >= 6 }
-            .maxByOrNull { (_, score, _) -> score }
-            ?.first
+            val prodLeaf = entry.leaf
+            val leafMatches = prodLeaf != null && consLeaf != null &&
+                (prodLeaf == consLeaf ||
+                    prodLeaf.removeSuffix("s") == consLeaf.removeSuffix("s") ||
+                    (sameLength &&
+                        prodLeaf.length >= 5 &&
+                        consLeaf.length >= 5 &&
+                        prodLeaf.commonPrefixWith(consLeaf).length >= maxOf(prodLeaf.length, consLeaf.length) - 1))
+            val hasDomainMatch = sameDto || leafMatches
+            if (!hasDomainMatch) continue
+            val score = (if (sameDto) 10 else 0) +
+                (if (sameLength) 4 else 0) +
+                (sharedSegments * 2) +
+                (if (leafMatches) 6 else 0)
+            if (score >= 6 && score > bestScore) {
+                bestScore = score
+                bestPair = entry.node to entry.contract
+            }
+        }
+        return bestPair
     }
 
     private fun methodsCompatible(producerMethod: String, consumerMethod: String): Boolean {

@@ -16,6 +16,7 @@
 
     <change-notes><![CDATA[
       <ul>
+        <li><b>0.1.2:</b> Large-repository performance &amp; scalability overhaul — linear O(N·M) dot-glob NFA and compiled rule indexing, O(1) indexed contract/import/suffix resolution, batched Mermaid member parsing, directory-pruned ignore traversal, SoftReference inspection caching with PSI pre-filtering, O(N log K) bounded min-heap canvas capping, index-cursor BFS layout, WeakMap graph metrics caching, parallel MCP/CLI compliance checks, and regression tests.</li>
         <li><b>0.1.1:</b> Large-repository responsiveness &amp; UI fixes — chunked non-blocking UAST extraction, 2D grid layout packing for large graphs, resizable node cards with wrapped paths, Bezier edge routing &amp; compact contract labels, scanning progress state, and security/reliability hardening across Core, MCP, CLI, Webview, and IntelliJ.</li>
         <li><b>0.1.0:</b> Initial release — Polyglot AST/PSI scanner, cross-language REST/Kafka contract verification, interactive C4 JCEF canvas, deterministic PSI refactorings, and OpenAI-compatible Self-Healing Agent workspace.</li>
       </ul>

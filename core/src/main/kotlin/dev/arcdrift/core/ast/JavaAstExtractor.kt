@@ -65,7 +65,7 @@ object JavaAstExtractor {
             }
         }
 
-        val totalLines = source.lines().size
+        val totalLines = countLines(source)
         val classes = mutableListOf<JvmParsedClassAst>()
 
         val typeDecls = cu.findAll(TypeDeclaration::class.java)
@@ -332,6 +332,18 @@ object JavaAstExtractor {
             positionalStrings = positional,
             rawTokensText = ann.toString()
         )
+    }
+
+    private fun countLines(text: String): Int {
+        if (text.isEmpty()) return 1
+        var lines = 1
+        for (i in 0 until text.length) {
+            val c = text[i]
+            if (c == '\n' || (c == '\r' && (i + 1 >= text.length || text[i + 1] != '\n'))) {
+                lines++
+            }
+        }
+        return lines
     }
 
     private fun extractExprStrings(expr: Expression): List<String> {

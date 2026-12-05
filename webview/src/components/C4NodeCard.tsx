@@ -71,19 +71,21 @@ export const C4NodeCard: React.FC<NodeProps> = ({ data, selected }) => {
         cursor: 'pointer'
       }}
     >
-      <NodeResizer
-        isVisible={Boolean(selected)}
-        minWidth={240}
-        minHeight={124}
-        lineStyle={{ borderColor: '#3b82f6' }}
-        handleStyle={{
-          width: 8,
-          height: 8,
-          borderRadius: 2,
-          backgroundColor: '#3b82f6',
-          borderColor: '#18181b'
-        }}
-      />
+      {selected && (
+        <NodeResizer
+          isVisible={true}
+          minWidth={240}
+          minHeight={124}
+          lineStyle={{ borderColor: '#3b82f6' }}
+          handleStyle={{
+            width: 8,
+            height: 8,
+            borderRadius: 2,
+            backgroundColor: '#3b82f6',
+            borderColor: '#18181b'
+          }}
+        />
+      )}
       <Handle
         type="target"
         position={Position.Top}

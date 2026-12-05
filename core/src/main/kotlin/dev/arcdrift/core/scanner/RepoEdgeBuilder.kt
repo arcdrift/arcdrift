@@ -55,6 +55,7 @@ internal object RepoEdgeBuilder {
             }
         }
 
+        val explicitImportsByFile = java.util.IdentityHashMap<JvmParsedFileAst, Map<String, List<String>>>()
         for (rec in scannedJvmClasses) {
             val fileAst = rec.fileAst
             val cls = rec.classAst
@@ -99,7 +100,7 @@ internal object RepoEdgeBuilder {
             }
 
             for (superSimple in cls.superTypeSimpleNames) {
-                resolveSimpleNameTarget(fileAst, cls, superSimple, nodesById, simpleNameToFqIds)?.let { target ->
+                resolveSimpleNameTarget(fileAst, cls, superSimple, nodesById, simpleNameToFqIds, explicitImportsByFile)?.let { target ->
                     val tgtNode = nodesById[target]
                     val isExtends = cls.kind != NodeKind.INTERFACE && tgtNode != null && tgtNode.kind != NodeKind.INTERFACE
                     if (isExtends) {
@@ -112,7 +113,7 @@ internal object RepoEdgeBuilder {
 
             for (refSimple in cls.referencedSimpleNames) {
                 if (refSimple in cls.superTypeSimpleNames) continue
-                resolveSimpleNameTarget(fileAst, cls, refSimple, nodesById, simpleNameToFqIds)?.let { target ->
+                resolveSimpleNameTarget(fileAst, cls, refSimple, nodesById, simpleNameToFqIds, explicitImportsByFile)?.let { target ->
                     addEdgeIfNew(cls.fqId, target, EdgeKind.DEPENDS_ON)
                 }
             }
@@ -156,6 +157,18 @@ internal object RepoEdgeBuilder {
             }
         }
 
+        val pySuffixToNodeId = HashMap<String, String>()
+        for (id in nodesById.keys) {
+            if (id.startsWith("py.")) {
+                val withoutInit = id.removeSuffix(".__init__")
+                val parts = withoutInit.split('.')
+                for (i in 1 until parts.size) {
+                    val suffix = parts.subList(i, parts.size).joinToString(".")
+                    pySuffixToNodeId.putIfAbsent(suffix, id)
+                }
+            }
+        }
+
         for ((pyNodeId, modules) in pyImportsByNodeId) {
             val currentPkgParts = pyNodeId.removePrefix("py.").split('.').dropLast(1)
             for (mod in modules) {
@@ -184,9 +197,7 @@ internal object RepoEdgeBuilder {
                     directCandidate in nodesById -> addEdgeIfNew(pyNodeId, directCandidate, EdgeKind.DEPENDS_ON)
                     "$directCandidate.__init__" in nodesById -> addEdgeIfNew(pyNodeId, "$directCandidate.__init__", EdgeKind.DEPENDS_ON)
                     else -> {
-                        val match = nodesById.keys.firstOrNull {
-                            it.startsWith("py.") && (it.endsWith(".$cleanMod") || it.endsWith(".$cleanMod.__init__"))
-                        }
+                        val match = pySuffixToNodeId[cleanMod]
                         if (match != null) {
                             addEdgeIfNew(pyNodeId, match, EdgeKind.DEPENDS_ON)
                         }
@@ -228,13 +239,17 @@ internal object RepoEdgeBuilder {
         cls: JvmParsedClassAst,
         simpleName: String,
         nodesById: Map<String, ArcNode>,
-        simpleNameToFqIds: Map<String, List<String>>
+        simpleNameToFqIds: Map<String, List<String>>,
+        explicitImportsByFile: MutableMap<JvmParsedFileAst, Map<String, List<String>>>
     ): String? {
         // 1. Check import aliases (`import com.acme.v2.OrderPort as Port`)
         fileAst.importAliases[simpleName]?.takeIf { it in nodesById && it != cls.fqId }?.let { return it }
 
         // 2. Check explicit imports (`import com.acme.v2.OrderPort`) — also disambiguates multiple classes sharing `simpleName`!
-        val explicitMatches = fileAst.explicitImports.filter { it.substringAfterLast('.') == simpleName }
+        val explicitMap = explicitImportsByFile.getOrPut(fileAst) {
+            fileAst.explicitImports.groupBy { it.substringAfterLast('.') }
+        }
+        val explicitMatches = explicitMap[simpleName].orEmpty()
         if (explicitMatches.isNotEmpty()) {
             return explicitMatches.firstOrNull { it in nodesById && it != cls.fqId }
         }

@@ -430,5 +430,32 @@ describe('ArcDrift Webview Canvas Model & Layout', () => {
     const noCap = capGraphForCanvas(DEMO_FALLBACK_GRAPH);
     expect(noCap.truncatedNodes).toBe(0);
     expect(noCap.truncatedEdges).toBe(0);
+
+    // Equal-score tie-breaking preserves earlier original array order in bounded min-heap selection
+    const tiedGraph = {
+      projectName: 'tied-scores',
+      c4Level: 'L3_COMPONENT' as const,
+      rules: [],
+      metadata: {},
+      nodes: Array.from({ length: 10 }, (_, idx) => ({
+        id: `com.acme.Node${idx}`,
+        label: `Node${idx}`,
+        kind: 'CLASS' as const,
+        c4Level: 'L3_COMPONENT' as const,
+        parentId: null,
+        stereotypes: [],
+        members: [],
+        contracts: [],
+        diffStatus: 'UNCHANGED' as const
+      })),
+      edges: []
+    };
+    const tiedCapped = capGraphForCanvas(tiedGraph, 4, 10);
+    expect(tiedCapped.graph.nodes.map((n) => n.id)).toEqual([
+      'com.acme.Node0',
+      'com.acme.Node1',
+      'com.acme.Node2',
+      'com.acme.Node3'
+    ]);
   });
 });

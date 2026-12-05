@@ -28,6 +28,7 @@ object ArcMermaidParser {
 
         val subgraphStack = ArrayDeque<String>()
         var pendingEdgeDirective: Map<String, String>? = null
+        val pendingMembersByNodeId = linkedMapOf<String, MutableList<MemberSignature>>()
         var lastNodeDirectiveId: String? = null
         var autoEdgeCounter = 1
 
@@ -132,9 +133,7 @@ object ArcMermaidParser {
                                     typeOrSignature = attrs["sig"] ?: attrs["signature"] ?: "(): Unit",
                                     visibility = attrs["vis"] ?: attrs["visibility"] ?: "public"
                                 )
-                                nodesById[targetNodeId] = existingNode.copy(
-                                    members = existingNode.members + member
-                                )
+                                pendingMembersByNodeId.getOrPut(targetNodeId) { mutableListOf() }.add(member)
                             }
                         }
                     }
@@ -258,6 +257,13 @@ object ArcMermaidParser {
                 lastNodeDirectiveId = null
             } else {
                 pendingEdgeDirective = null
+            }
+        }
+
+        for ((nodeId, addedMembers) in pendingMembersByNodeId) {
+            val existing = nodesById[nodeId]
+            if (existing != null) {
+                nodesById[nodeId] = existing.copy(members = existing.members + addedMembers)
             }
         }
 

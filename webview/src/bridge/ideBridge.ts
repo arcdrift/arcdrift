@@ -51,10 +51,14 @@ export function filterGraphByZoomAndDiff(
   }
 
   const nodeById = new Map(graph.nodes.map((n) => [n.id, n]));
+  const containerCache = new Map<string, string>();
   const resolveEffectiveContainerId = (startId: string): string => {
+    const cached = containerCache.get(startId);
+    if (cached !== undefined) return cached;
     const visited = new Set<string>([startId]);
     let curr = nodeById.get(startId);
     if (curr && levelOrder[curr.c4Level] <= maxOrdinal) {
+      containerCache.set(startId, curr.id);
       return curr.id;
     }
     let candidate = startId;
@@ -68,6 +72,7 @@ export function filterGraphByZoomAndDiff(
       }
       curr = parent;
     }
+    containerCache.set(startId, candidate);
     return candidate;
   };
 
@@ -153,11 +158,20 @@ export function filterGraphByZoomAndDiff(
   // If viewing L2_CONTAINER and edges exist between child components, roll up edges, status, contracts, and members to parent containers
   if (maxZoomLevel === 'L2_CONTAINER' && graph.edges.length > 0) {
     const containerEdgesMap = new Map<string, typeof graph.edges[number]>();
+    const violationsByEdgeKey = new Map<string, Set<string>>();
     for (const e of graph.edges) {
       const srcParent = resolveEffectiveContainerId(e.sourceId);
       const tgtParent = resolveEffectiveContainerId(e.targetId);
       if (srcParent !== tgtParent && visibleIds.has(srcParent) && visibleIds.has(tgtParent)) {
         const key = `${srcParent}->${tgtParent}`;
+        if (e.violations && e.violations.length > 0) {
+          let vSet = violationsByEdgeKey.get(key);
+          if (!vSet) {
+            vSet = new Set<string>();
+            violationsByEdgeKey.set(key, vSet);
+          }
+          for (const v of e.violations) vSet.add(v);
+        }
         const existing = containerEdgesMap.get(key);
         if (!existing) {
           containerEdgesMap.set(key, {
@@ -167,9 +181,6 @@ export function filterGraphByZoomAndDiff(
             targetId: tgtParent
           });
         } else {
-          const mergedViolations = Array.from(
-            new Set([...(existing.violations ?? []), ...(e.violations ?? [])])
-          );
           const isViolation = existing.diffStatus === 'VIOLATION' || e.diffStatus === 'VIOLATION';
           containerEdgesMap.set(key, {
             ...(e.diffStatus === 'VIOLATION' ? e : existing),
@@ -177,10 +188,15 @@ export function filterGraphByZoomAndDiff(
             sourceId: srcParent,
             targetId: tgtParent,
             inCycle: existing.inCycle || e.inCycle,
-            diffStatus: isViolation ? 'VIOLATION' : existing.diffStatus,
-            violations: mergedViolations
+            diffStatus: isViolation ? 'VIOLATION' : existing.diffStatus
           });
         }
+      }
+    }
+    for (const [key, vSet] of violationsByEdgeKey) {
+      const edge = containerEdgesMap.get(key);
+      if (edge) {
+        edge.violations = Array.from(vSet);
       }
     }
 
@@ -274,13 +290,94 @@ export function filterGraphByZoomAndDiff(
 export const DEFAULT_MAX_CANVAS_NODES = 250;
 export const DEFAULT_MAX_CANVAS_EDGES = 600;
 
+const initialZoomCache = new WeakMap<ArcGraph, C4Level>();
+const metricsCache = new WeakMap<ArcGraph, CanvasHealthMetrics>();
+
+function selectTopK<T>(items: T[], k: number, scoreFn: (item: T) => number): T[] {
+  if (items.length <= k) return items;
+  if (k <= 0) return [];
+  // Bounded min-heap of size k: O(N log K) without sorting all N items; ties favor earlier index
+  const heap: { item: T; score: number; idx: number }[] = [];
+  const isHigherPriority = (
+    a: { score: number; idx: number },
+    b: { score: number; idx: number }
+  ) => a.score > b.score || (a.score === b.score && a.idx < b.idx);
+  const siftUp = (idx: number) => {
+    while (idx > 0) {
+      const parent = (idx - 1) >> 1;
+      if (!isHigherPriority(heap[parent], heap[idx])) break;
+      const tmp = heap[parent];
+      heap[parent] = heap[idx];
+      heap[idx] = tmp;
+      idx = parent;
+    }
+  };
+  const siftDown = (idx: number) => {
+    const len = heap.length;
+    while (true) {
+      let smallest = idx;
+      const left = idx * 2 + 1;
+      const right = idx * 2 + 2;
+      if (left < len && isHigherPriority(heap[smallest], heap[left])) smallest = left;
+      if (right < len && isHigherPriority(heap[smallest], heap[right])) smallest = right;
+      if (smallest === idx) break;
+      const tmp = heap[idx];
+      heap[idx] = heap[smallest];
+      heap[smallest] = tmp;
+      idx = smallest;
+    }
+  };
+  for (let i = 0; i < items.length; i++) {
+    const score = scoreFn(items[i]);
+    if (heap.length < k) {
+      heap.push({ item: items[i], score, idx: i });
+      siftUp(heap.length - 1);
+    } else {
+      const candidate = { item: items[i], score, idx: i };
+      if (isHigherPriority(candidate, heap[0])) {
+        heap[0] = candidate;
+        siftDown(0);
+      }
+    }
+  }
+  heap.sort((a, b) => b.score - a.score || a.idx - b.idx);
+  return heap.map((entry) => entry.item);
+}
+
 /**
  * Picks an initial C4 zoom level that keeps large monorepos responsive without freezing layout/DOM.
  * Uses only levels exposed in SpecToolbar (`L2_CONTAINER` / `L3_COMPONENT`) so the selector and graph stay in sync.
  */
 export function selectInitialZoomLevel(graph: ArcGraph): C4Level {
-  const l3Count = filterGraphByZoomAndDiff(graph, 'L3_COMPONENT', false).nodes.length;
-  return l3Count <= 150 ? 'L3_COMPONENT' : 'L2_CONTAINER';
+  const cached = initialZoomCache.get(graph);
+  if (cached) return cached;
+  let hasComponentNodes = false;
+  for (const n of graph.nodes) {
+    if (n.c4Level === 'L3_COMPONENT' || n.c4Level === 'L4_CODE') {
+      hasComponentNodes = true;
+      break;
+    }
+  }
+  const edgeEndpoints = hasComponentNodes ? new Set<string>() : null;
+  if (edgeEndpoints) {
+    for (const e of graph.edges) {
+      edgeEndpoints.add(e.sourceId);
+      edgeEndpoints.add(e.targetId);
+    }
+  }
+  let l3Count = 0;
+  let result: C4Level = 'L3_COMPONENT';
+  for (const n of graph.nodes) {
+    if (n.c4Level === 'L4_CODE') continue;
+    if (hasComponentNodes && n.kind === 'PACKAGE' && !edgeEndpoints!.has(n.id)) continue;
+    l3Count++;
+    if (l3Count > 150) {
+      result = 'L2_CONTAINER';
+      break;
+    }
+  }
+  initialZoomCache.set(graph, result);
+  return result;
 }
 
 export interface BoundedCanvasGraph {
@@ -329,7 +426,7 @@ export function capGraphForCanvas(
       if (connectedIds.has(n.id)) score += 50;
       return score;
     };
-    keptNodes = [...graph.nodes].sort((a, b) => scoreNode(b) - scoreNode(a)).slice(0, maxNodes);
+    keptNodes = selectTopK(graph.nodes, maxNodes, scoreNode);
   }
 
   const keptIds = new Set(keptNodes.map((n) => n.id));
@@ -344,7 +441,7 @@ export function capGraphForCanvas(
       if (e.diffStatus !== 'UNCHANGED') score += 50;
       return score;
     };
-    keptEdges = [...candidateEdges].sort((a, b) => scoreEdge(b) - scoreEdge(a)).slice(0, maxEdges);
+    keptEdges = selectTopK(candidateEdges, maxEdges, scoreEdge);
   }
 
   return {
@@ -369,25 +466,30 @@ export interface CanvasHealthMetrics {
 }
 
 export function computeCanvasMetrics(graph: ArcGraph): CanvasHealthMetrics {
+  const cached = metricsCache.get(graph);
+  if (cached) return cached;
   let addedCount = 0;
   let modifiedCount = 0;
   let blastImpactedCount = 0;
   let contractCount = 0;
+  let cycleEdgeCount = 0;
 
-  const hasDetailedViolations =
-    graph.nodes.some((n) => (n.violations?.length ?? 0) > 0) ||
-    graph.edges.some((e) => (e.violations?.length ?? 0) > 0);
-
+  let hasDetailedEdgeViolations = false;
   const nodesCoveredByViolatedEdges = new Set<string>();
   let edgeViolationCount = 0;
 
   for (const e of graph.edges) {
+    if (e.inCycle) cycleEdgeCount++;
+    if (e.violations && e.violations.length > 0) hasDetailedEdgeViolations = true;
     if (e.diffStatus === 'VIOLATION') {
       nodesCoveredByViolatedEdges.add(e.sourceId);
       nodesCoveredByViolatedEdges.add(e.targetId);
       edgeViolationCount += Math.max(1, e.violations?.length ?? 1);
     }
   }
+
+  const hasDetailedViolations =
+    hasDetailedEdgeViolations || graph.nodes.some((n) => (n.violations?.length ?? 0) > 0);
 
   let nodeViolationCount = 0;
   for (const n of graph.nodes) {
@@ -405,9 +507,8 @@ export function computeCanvasMetrics(graph: ArcGraph): CanvasHealthMetrics {
   }
 
   const violationCount = nodeViolationCount + edgeViolationCount;
-  const cycleEdgeCount = graph.edges.filter((e) => e.inCycle).length;
 
-  return {
+  const result: CanvasHealthMetrics = {
     totalNodes: graph.nodes.length,
     addedCount,
     modifiedCount,
@@ -416,6 +517,8 @@ export function computeCanvasMetrics(graph: ArcGraph): CanvasHealthMetrics {
     cycleEdgeCount,
     contractCount
   };
+  metricsCache.set(graph, result);
+  return result;
 }
 
 export function diffStatusBadgeColor(status: DiffStatus): {

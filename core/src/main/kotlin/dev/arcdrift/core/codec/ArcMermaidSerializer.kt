@@ -274,8 +274,10 @@ object ArcMermaidSerializer {
         "end", "subgraph", "graph", "flowchart", "style", "class", "classdef", "click", "direction"
     )
 
+    private val NON_ALNUM_REGEX = Regex("[^a-zA-Z0-9_]")
+
     fun toMermaidId(id: String): String {
-        val sanitized = id.replace(Regex("[^a-zA-Z0-9_]"), "_")
+        val sanitized = id.replace(NON_ALNUM_REGEX, "_")
         return if (sanitized.lowercase() in MERMAID_RESERVED_KEYWORDS) "node_$sanitized" else sanitized
     }
 

@@ -50,7 +50,7 @@ data class SarifReportingDescriptor(
 @Serializable
 data class SarifDriver(
     val name: String = "ArcDrift",
-    val version: String = "0.1.1",
+    val version: String = "0.1.2",
     val informationUri: String = "https://arcdrift.dev",
     val rules: List<SarifReportingDescriptor>
 )

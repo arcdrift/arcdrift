@@ -153,6 +153,25 @@ object TypeScriptAstParser {
             if (!changed) return@repeat
         }
 
+        var singleCandidateDtoType: String? = null
+        for (name in tsTypes.keys) {
+            val isCandidate = !name.endsWith("Props", ignoreCase = true) &&
+                !name.endsWith("State", ignoreCase = true) &&
+                !name.endsWith("Params", ignoreCase = true) &&
+                (name.endsWith("Dto", ignoreCase = true) ||
+                    name.endsWith("Model", ignoreCase = true) ||
+                    name.endsWith("Response", ignoreCase = true) ||
+                    name.endsWith("Record", ignoreCase = true) ||
+                    (name.length >= 3 && name[0] == 'I' && name[1].isUpperCase()))
+            if (isCandidate) {
+                if (singleCandidateDtoType != null) {
+                    singleCandidateDtoType = null
+                    break
+                }
+                singleCandidateDtoType = name
+            }
+        }
+
         // Pass 2: Walk Tree-sitter CST/AST for `call_expression` (`fetch` / `axios` / `useApiQuery` / SDK methods)
         walkTree(root) { node ->
             if (node.type == "call_expression") {
@@ -243,20 +262,10 @@ object TypeScriptAstParser {
 
                         if (url != null) {
                             val enclosingPromiseDto = findEnclosingFunctionPromiseType(bytes, node)
-                            val candidateDtoTypes = tsTypes.filterKeys { name ->
-                                !name.endsWith("Props", ignoreCase = true) &&
-                                    !name.endsWith("State", ignoreCase = true) &&
-                                    !name.endsWith("Params", ignoreCase = true) &&
-                                    (name.endsWith("Dto", ignoreCase = true) ||
-                                        name.endsWith("Model", ignoreCase = true) ||
-                                        name.endsWith("Response", ignoreCase = true) ||
-                                        name.endsWith("Record", ignoreCase = true) ||
-                                        (name.length >= 3 && name[0] == 'I' && name[1].isUpperCase()))
-                            }
                             val resolvedDto = when {
                                 explicitGenericDto != null && explicitGenericDto in tsTypes -> explicitGenericDto
                                 enclosingPromiseDto != null && enclosingPromiseDto in tsTypes -> enclosingPromiseDto
-                                candidateDtoTypes.size == 1 -> candidateDtoTypes.keys.first()
+                                singleCandidateDtoType != null -> singleCandidateDtoType
                                 else -> explicitGenericDto ?: enclosingPromiseDto
                             }
                             val dtoFields = resolvedDto?.let { tsTypes[it] }.orEmpty()

@@ -55,6 +55,7 @@ class LocalBrowserUiServer(
     }
 
     private val stateLock = Any()
+    private val initialGraphServed = java.util.concurrent.atomic.AtomicBoolean(false)
     private val sessionTokenBytes: ByteArray = ByteArray(16).also { SecureRandom().nextBytes(it) }
     val sessionToken: String = sessionTokenBytes.joinToString("") { "%02x".format(it) }
 
@@ -251,7 +252,11 @@ class LocalBrowserUiServer(
 
         return when (msgType) {
             "REQUEST_INITIAL_GRAPH" -> {
-                val graph = refreshGraph()
+                val graph = if (initialGraphServed.compareAndSet(false, true) && currentGraph.nodes.isNotEmpty()) {
+                    currentGraph
+                } else {
+                    refreshGraph()
+                }
                 buildJsonArray {
                     add(graphUpdatedEnvelope(graph))
                 }

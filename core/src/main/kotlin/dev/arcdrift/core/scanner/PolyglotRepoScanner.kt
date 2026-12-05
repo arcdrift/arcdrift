@@ -100,7 +100,10 @@ object PolyglotRepoScanner {
             specGraph?.rules.orEmpty()
         } else {
             discoveredSpecs
-                .flatMap { f -> runCatching { ArcMermaidParser.parse(readFileWithOverride(f)).rules }.getOrDefault(emptyList()) }
+                .flatMap { f ->
+                    if (f == specFile && specGraph != null) specGraph.rules
+                    else runCatching { ArcMermaidParser.parse(readFileWithOverride(f)).rules }.getOrDefault(emptyList())
+                }
                 .distinctBy { it.id }
         }
 
@@ -133,7 +136,7 @@ object PolyglotRepoScanner {
         fun parseSingleFile(file: File): ParsedSourceFile? {
             val relPath = file.relativeTo(rootDir).invariantSeparatorsPath
             val rawText = readFileWithOverride(file)
-            val lineCount = maxOf(1, rawText.lines().size)
+            val lineCount = countLinesFast(rawText)
             return when (file.extension.lowercase()) {
                 "java" -> if (includeJvmSources) {
                     val ast = astCache.getOrParseJvm("java", "", rawText) {
@@ -507,7 +510,12 @@ object PolyglotRepoScanner {
         val ignoredSuffixes = setOf(".spec.ts", ".test.ts", ".spec.tsx", ".test.tsx", "_test.py")
         val visitedDirs = HashSet<String>()
         return rootDir.walkTopDown()
-            .onEnter { isSafeWalkDir(it, rootDir, visitedDirs) }
+            .onEnter { dir ->
+                if (!isSafeWalkDir(dir, rootDir, visitedDirs)) return@onEnter false
+                if (dir == rootDir) return@onEnter true
+                val relDir = dir.relativeTo(rootDir).invariantSeparatorsPath
+                !ignoreConfig.isPathIgnored(relDir) && !ignoreConfig.isPathIgnored("$relDir/")
+            }
             .filter { file ->
                 if (!file.isFile) return@filter false
                 if (runCatching { Files.isSymbolicLink(file.toPath()) }.getOrDefault(false)) return@filter false
@@ -529,5 +537,17 @@ object PolyglotRepoScanner {
             }
             .sortedBy { it.invariantSeparatorsPath }
             .toList()
+    }
+
+    private fun countLinesFast(text: String): Int {
+        if (text.isEmpty()) return 1
+        var lines = 1
+        for (i in 0 until text.length) {
+            val c = text[i]
+            if (c == '\n' || (c == '\r' && (i + 1 >= text.length || text[i + 1] != '\n'))) {
+                lines++
+            }
+        }
+        return lines
     }
 }

@@ -221,6 +221,13 @@ function normalizeIncomingGraph(raw: ArcGraph): ArcGraph {
   };
 }
 
+const MAX_AGENT_STEPS = 250;
+
+function appendAgentStep(prevSteps: AgentStepEvent[], step: AgentStepEvent): AgentStepEvent[] {
+  const next = [...prevSteps, step];
+  return next.length > MAX_AGENT_STEPS ? next.slice(next.length - MAX_AGENT_STEPS) : next;
+}
+
 export function reduceIncomingIdeMessage(
   prev: CanvasIncomingState,
   message: IncomingIdeMessage
@@ -271,18 +278,15 @@ export function reduceIncomingIdeMessage(
     next.saveLoadedConfig = loadedConfig;
   } else if (message.type === 'AGENT_MODELS_LOADED') {
     if (typeof message.error === 'string' && message.error) {
-      next.agentSteps = [
-        ...prev.agentSteps,
-        {
-          kind: 'error',
-          title: 'Failed to fetch /v1/models',
-          detail: message.error || 'Unknown error',
-          turn: 0,
-          maxTurns: prev.agentMaxTurns,
-          done: false,
-          success: false
-        }
-      ];
+      next.agentSteps = appendAgentStep(prev.agentSteps, {
+        kind: 'error',
+        title: 'Failed to fetch /v1/models',
+        detail: message.error || 'Unknown error',
+        turn: 0,
+        maxTurns: prev.agentMaxTurns,
+        done: false,
+        success: false
+      });
     } else {
       const models = Array.isArray(message.models)
         ? message.models.filter((m): m is string => typeof m === 'string')
@@ -292,24 +296,21 @@ export function reduceIncomingIdeMessage(
         next.agentModel = models[0];
         next.autoPersistModel = models[0];
       }
-      next.agentSteps = [
-        ...prev.agentSteps,
-        {
-          kind: 'status',
-          title: `Discovered ${pluralize(models.length, 'model')} from ${typeof message.baseUrl === 'string' ? message.baseUrl : ''}`,
-          detail: models.join(', '),
-          turn: 0,
-          maxTurns: prev.agentMaxTurns,
-          done: false,
-          success: true
-        }
-      ];
+      next.agentSteps = appendAgentStep(prev.agentSteps, {
+        kind: 'status',
+        title: `Discovered ${pluralize(models.length, 'model')} from ${typeof message.baseUrl === 'string' ? message.baseUrl : ''}`,
+        detail: models.join(', '),
+        turn: 0,
+        maxTurns: prev.agentMaxTurns,
+        done: false,
+        success: true
+      });
     }
   } else if (message.type === 'AGENT_STEP') {
     if (!message.step || typeof message.step !== 'object' || typeof message.step.title !== 'string') {
       return next;
     }
-    next.agentSteps = [...prev.agentSteps, message.step];
+    next.agentSteps = appendAgentStep(prev.agentSteps, message.step);
     next.statusToast = message.step.title;
     const autoSelectedMatch = message.step.title.match(/auto-selected '([^']+)'/);
     if (autoSelectedMatch && autoSelectedMatch[1]) {
@@ -323,18 +324,15 @@ export function reduceIncomingIdeMessage(
     if (typeof message.logLine !== 'string') {
       return next;
     }
-    next.agentSteps = [
-      ...prev.agentSteps,
-      {
-        kind: message.done ? (message.success === false ? 'error' : 'complete') : 'status',
-        title: message.logLine,
-        detail: '',
-        turn: 0,
-        maxTurns: prev.agentMaxTurns,
-        done: Boolean(message.done),
-        success: message.success !== false
-      }
-    ];
+    next.agentSteps = appendAgentStep(prev.agentSteps, {
+      kind: message.done ? (message.success === false ? 'error' : 'complete') : 'status',
+      title: message.logLine,
+      detail: '',
+      turn: 0,
+      maxTurns: prev.agentMaxTurns,
+      done: Boolean(message.done),
+      success: message.success !== false
+    });
     next.statusToast = message.logLine;
     if (message.done) {
       next.agentRunning = false;

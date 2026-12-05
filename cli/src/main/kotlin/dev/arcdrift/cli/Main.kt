@@ -33,6 +33,7 @@ import dev.arcdrift.core.rules.ArchUnitTestGenerator
 import dev.arcdrift.core.spi.ArcDriftSpiLoader
 import dev.arcdrift.core.spi.ComplianceCheckSummary
 import dev.arcdrift.mcp.protocol.ArchitecturalComplianceReport
+import java.util.concurrent.CompletableFuture
 import dev.arcdrift.mcp.server.ArcDriftMcpServer
 import dev.arcdrift.mcp.transport.StdioMcpTransport
 import kotlinx.serialization.encodeToString
@@ -52,7 +53,7 @@ class ArcRootCommand(
     override fun help(context: Context): String = "ArcDrift — The AI Architecture Control Plane, Spec-and-Verify Engine & MCP Server."
 
     init {
-        versionOption(versionString ?: ArcRootCommand::class.java.`package`?.implementationVersion ?: "0.1.1")
+        versionOption(versionString ?: ArcRootCommand::class.java.`package`?.implementationVersion ?: "0.1.2")
     }
 
     override fun run() = Unit
@@ -132,10 +133,16 @@ class CheckCommand : CliktCommand(name = "check") {
             writeTextFile(targetPath, archUnitCode)
         }
 
-        val cycles = TarjanCycleDetector.findCycles(graph)
-        val ruleViolations = ArcRuleEngine.evaluate(graph)
         val ignoreConfig = ArcDriftIgnore.load(rootDir)
-        val contractViolations = PolyglotContractBridge.linkAndVerify(graph, mergedUpstreamManifest, ignoreConfig).violations
+        val cyclesFuture = CompletableFuture.supplyAsync { TarjanCycleDetector.findCycles(graph) }
+        val ruleViolationsFuture = CompletableFuture.supplyAsync { ArcRuleEngine.evaluate(graph) }
+        val contractViolationsFuture = CompletableFuture.supplyAsync {
+            PolyglotContractBridge.linkAndVerify(graph, mergedUpstreamManifest, ignoreConfig).violations
+        }
+        CompletableFuture.allOf(cyclesFuture, ruleViolationsFuture, contractViolationsFuture).join()
+        val cycles = cyclesFuture.join()
+        val ruleViolations = ruleViolationsFuture.join()
+        val contractViolations = contractViolationsFuture.join()
         val passed = cycles.isEmpty() && ruleViolations.isEmpty() && contractViolations.isEmpty()
         ArcDriftSpiLoader.recordComplianceCheck(
             ComplianceCheckSummary(

@@ -49,16 +49,16 @@ class ArcBoundaryInspection : LocalInspectionTool() {
         if (service.currentGraph.nodes.isEmpty() && service.currentGraph.rules.isEmpty()) {
             service.scheduleRefreshIfIdle(50)
         }
-        val graph = service.currentGraph
+        val index = service.getInspectionIndex()
+        val graph = index.graph
         val rules = graph.rules
         if (rules.isEmpty()) {
             return PsiElementVisitor.EMPTY_VISITOR
         }
-        val nodeMap = graph.nodeMap()
+        val nodeMap = index.nodeMap
         val knownNodeIds = nodeMap.keys
-        val simpleNameToFqIds = graph.nodes
-            .filter { it.c4Level == C4Level.L3_COMPONENT }
-            .groupBy({ it.label }, { it.id })
+        val simpleNameToFqIds = index.simpleNameToFqIds
+        val compiledRules = index.compiledRules
 
         val psiFile = holder.file
         val ktFile = psiFile as? KtFile
@@ -214,37 +214,45 @@ class ArcBoundaryInspection : LocalInspectionTool() {
                     return
                 }
 
-                val uCall = runPsiSafely { element.toUElement(UCallExpression::class.java) }.getOrNull()
-                if (uCall != null && uCall.sourcePsi == element) {
-                    val sourceClassFq = resolveEnclosingSourceFq(element)
-                    val resolvedMethod = runPsiSafely { uCall.resolve() }.getOrNull()
-                    val methodName = uCall.methodName ?: uCall.methodIdentifier?.name
-                    val targetClassFq = resolvedMethod?.containingClass?.qualifiedName
-                        ?: runPsiSafely { PsiTypesUtil.getPsiClass(uCall.returnType)?.qualifiedName }.getOrNull()
-                        ?: methodName?.takeIf { it.isNotEmpty() && it[0].isUpperCase() }
-                            ?.let { resolveSimpleNameTarget(sourceClassFq, it) }
-                    if (targetClassFq != null && targetClassFq != sourceClassFq) {
-                        checkAndReportViolation(element, sourceClassFq, targetClassFq, EdgeKind.CALLS)
+                val isCallCandidate = element is org.jetbrains.kotlin.psi.KtCallExpression ||
+                    element is com.intellij.psi.PsiCallExpression
+                if (isCallCandidate) {
+                    val uCall = runPsiSafely { element.toUElement(UCallExpression::class.java) }.getOrNull()
+                    if (uCall != null && uCall.sourcePsi == element) {
+                        val sourceClassFq = resolveEnclosingSourceFq(element)
+                        val resolvedMethod = runPsiSafely { uCall.resolve() }.getOrNull()
+                        val methodName = uCall.methodName ?: uCall.methodIdentifier?.name
+                        val targetClassFq = resolvedMethod?.containingClass?.qualifiedName
+                            ?: runPsiSafely { PsiTypesUtil.getPsiClass(uCall.returnType)?.qualifiedName }.getOrNull()
+                            ?: methodName?.takeIf { it.isNotEmpty() && it[0].isUpperCase() }
+                                ?.let { resolveSimpleNameTarget(sourceClassFq, it) }
+                        if (targetClassFq != null && targetClassFq != sourceClassFq) {
+                            checkAndReportViolation(element, sourceClassFq, targetClassFq, EdgeKind.CALLS)
+                        }
+                        return
                     }
-                    return
                 }
 
-                val uQual = runPsiSafely { element.toUElement(UQualifiedReferenceExpression::class.java) }.getOrNull()
-                if (uQual != null && uQual.sourcePsi == element) {
-                    val sourceClassFq = resolveEnclosingSourceFq(element)
-                    val resolved = runPsiSafely { uQual.resolve() }.getOrNull()
-                    val rawQualText = uQual.asRenderString().substringBefore('(').trim()
-                    val targetClassFq = when (resolved) {
-                        is PsiClass -> resolved.qualifiedName
-                        is PsiMember -> resolved.containingClass?.qualifiedName
-                        else -> when {
-                            rawQualText in knownNodeIds -> rawQualText
-                            rawQualText.substringBeforeLast('.', "") in knownNodeIds -> rawQualText.substringBeforeLast('.')
-                            else -> resolveSimpleNameTarget(sourceClassFq, rawQualText.substringBefore('.'))
+                val isQualCandidate = element is org.jetbrains.kotlin.psi.KtQualifiedExpression ||
+                    element is com.intellij.psi.PsiReferenceExpression
+                if (isQualCandidate) {
+                    val uQual = runPsiSafely { element.toUElement(UQualifiedReferenceExpression::class.java) }.getOrNull()
+                    if (uQual != null && uQual.sourcePsi == element) {
+                        val sourceClassFq = resolveEnclosingSourceFq(element)
+                        val resolved = runPsiSafely { uQual.resolve() }.getOrNull()
+                        val rawQualText = uQual.asRenderString().substringBefore('(').trim()
+                        val targetClassFq = when (resolved) {
+                            is PsiClass -> resolved.qualifiedName
+                            is PsiMember -> resolved.containingClass?.qualifiedName
+                            else -> when {
+                                rawQualText in knownNodeIds -> rawQualText
+                                rawQualText.substringBeforeLast('.', "") in knownNodeIds -> rawQualText.substringBeforeLast('.')
+                                else -> resolveSimpleNameTarget(sourceClassFq, rawQualText.substringBefore('.'))
+                            }
                         }
-                    }
-                    if (targetClassFq != null && targetClassFq != sourceClassFq) {
-                        checkAndReportViolation(element, sourceClassFq, targetClassFq, EdgeKind.DEPENDS_ON)
+                        if (targetClassFq != null && targetClassFq != sourceClassFq) {
+                            checkAndReportViolation(element, sourceClassFq, targetClassFq, EdgeKind.DEPENDS_ON)
+                        }
                     }
                 }
             }
@@ -255,26 +263,13 @@ class ArcBoundaryInspection : LocalInspectionTool() {
                 targetFq: String,
                 edgeKind: String
             ) {
-                val srcNode = nodeMap[sourceFq] ?: ArcNode(
-                    id = sourceFq,
-                    label = sourceFq.substringAfterLast('.'),
-                    parentId = sourceFq.substringBeforeLast('.', "").ifEmpty { null }
+                val _unusedKind = edgeKind
+                val violations = ArcRuleEngine.evaluateSingleEdge(
+                    compiledRules = compiledRules,
+                    nodeMap = nodeMap,
+                    sourceId = sourceFq,
+                    targetId = targetFq
                 )
-                val tgtNode = nodeMap[targetFq] ?: ArcNode(
-                    id = targetFq,
-                    label = targetFq.substringAfterLast('.'),
-                    parentId = targetFq.substringBeforeLast('.', "").ifEmpty { null }
-                )
-                val miniGraph = ArcGraph(
-                    projectName = project.name,
-                    rules = rules,
-                    nodes = listOf(srcNode, tgtNode),
-                    edges = listOf(
-                        ArcEdge(id = "inspection-check", sourceId = sourceFq, targetId = targetFq, kind = edgeKind)
-                    )
-                )
-
-                val violations = ArcRuleEngine.evaluate(miniGraph)
                 for (v in violations) {
                     holder.registerProblem(
                         element,
