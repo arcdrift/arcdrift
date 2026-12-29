@@ -8,12 +8,21 @@ import org.treesitter.TSParser
 import org.treesitter.TreeSitterPython
 
 @Serializable
+data class PyRouterInclude(
+    val targetExpr: String,
+    val prefix: String
+)
+
+@Serializable
 data class PyParsedFileAst(
     val importModules: List<String> = emptyList(),
     val models: Map<String, Map<String, String>>,
     val contracts: List<ContractEndpoint>,
     val apiPrefixConstants: Map<String, String> = emptyMap(),
-    val modelParents: Map<String, List<String>> = emptyMap()
+    val modelParents: Map<String, List<String>> = emptyMap(),
+    val routerIncludes: List<PyRouterInclude> = emptyList(),
+    val importBindings: Map<String, String> = emptyMap(),
+    val extraAllowedModels: Set<String> = emptySet()
 )
 
 /**
@@ -23,8 +32,10 @@ data class PyParsedFileAst(
 object PythonAstParser {
 
     private val HTTP_CLIENTS = setOf("requests", "httpx", "client", "session")
+    private val AMBIGUOUS_HTTP_CLIENTS = setOf("client", "session")
     private val HTTP_VERBS = setOf("get", "post", "put", "delete", "patch")
     private val FASTAPI_ROUTERS = setOf("app", "router")
+    private val BASE_VAR_URL_REGEX = Regex("""^\{[^}/]+}/""")
 
     private val PY_LANGUAGE = TreeSitterPython()
     private val PY_PARSER: ThreadLocal<TSParser> = ThreadLocal.withInitial {
@@ -38,7 +49,10 @@ object PythonAstParser {
         val bytes = source.toByteArray(Charsets.UTF_8)
 
         val importModules = mutableListOf<String>()
+        val importBindings = linkedMapOf<String, String>()
+        val routerIncludes = mutableListOf<PyRouterInclude>()
         val models = linkedMapOf<String, Map<String, String>>()
+        val extraAllowedModels = linkedSetOf<String>()
         val modelParents = linkedMapOf<String, MutableList<String>>()
         val stringVars = linkedMapOf<String, String>()
         val routerPrefixes = linkedMapOf<String, String>()
@@ -84,6 +98,27 @@ object PythonAstParser {
                             }
                         } else if (mod.isNotEmpty()) {
                             importModules.add(mod)
+                            for (k in 0 until node.namedChildCount) {
+                                val child = node.getNamedChild(k)
+                                if (child == modNode || child.type == "relative_import" || child.type == "import_prefix") continue
+                                when (child.type) {
+                                    "aliased_import" -> {
+                                        val origNode = child.getChildByFieldName("name")
+                                        val aliasNode = child.getChildByFieldName("alias")
+                                        val origName = if (!origNode.isNull) TypeScriptAstParser.sliceText(bytes, origNode).trim() else ""
+                                        val aliasName = if (!aliasNode.isNull) TypeScriptAstParser.sliceText(bytes, aliasNode).trim() else origName
+                                        if (origName.isNotEmpty() && aliasName.isNotEmpty()) {
+                                            importBindings[aliasName] = "$mod.$origName"
+                                        }
+                                    }
+                                    "dotted_name", "identifier" -> {
+                                        val name = TypeScriptAstParser.sliceText(bytes, child).trim()
+                                        if (name.isNotEmpty() && name != "*") {
+                                            importBindings[name] = "$mod.$name"
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -109,6 +144,9 @@ object PythonAstParser {
                             modelParents.getOrPut(className) { mutableListOf() }.addAll(parents)
                         }
                         val ownFields = extractPythonClassFields(bytes, bodyNode)
+                        if (className.isNotEmpty() && hasExtraAllowModelConfig(bytes, bodyNode)) {
+                            extraAllowedModels.add(className)
+                        }
                         if (className.isNotEmpty() && (ownFields.isNotEmpty() || parents.isNotEmpty())) {
                             models[className] = ownFields
                         }
@@ -251,7 +289,28 @@ object PythonAstParser {
                     val argsNode = node.getChildByFieldName("arguments")
                     if (!fnNode.isNull && !argsNode.isNull) {
                         val (clientPrefix, verbPart) = extractPyAttributeReceiverAndName(bytes, fnNode)
-                        if (clientPrefix in HTTP_CLIENTS && verbPart in HTTP_VERBS) {
+                        if (verbPart == "include_router" && argsNode.namedChildCount > 0) {
+                            val targetArg = argsNode.getNamedChild(0)
+                            val targetExpr = if (targetArg.type != "keyword_argument") {
+                                TypeScriptAstParser.sliceText(bytes, targetArg).trim()
+                            } else ""
+                            var prefixVal: String? = null
+                            for (j in 0 until argsNode.namedChildCount) {
+                                val arg = argsNode.getNamedChild(j)
+                                if (arg.type == "keyword_argument") {
+                                    val kNode = arg.getChildByFieldName("name")
+                                    val vNode = arg.getChildByFieldName("value")
+                                    if (!kNode.isNull && !vNode.isNull &&
+                                        TypeScriptAstParser.sliceText(bytes, kNode).trim() == "prefix"
+                                    ) {
+                                        prefixVal = extractPyUrlExpression(bytes, vNode, stringVars)
+                                    }
+                                }
+                            }
+                            if (targetExpr.isNotEmpty() && !prefixVal.isNullOrEmpty()) {
+                                routerIncludes.add(PyRouterInclude(targetExpr = targetExpr, prefix = prefixVal))
+                            }
+                        } else if (clientPrefix in HTTP_CLIENTS && verbPart in HTTP_VERBS) {
                             var url: String? = null
                             for (j in 0 until argsNode.namedChildCount) {
                                 val arg = argsNode.getNamedChild(j)
@@ -261,7 +320,15 @@ object PythonAstParser {
                                     break
                                 }
                             }
-                            if (url != null) {
+                            val isValidUrl = url != null && (
+                                clientPrefix !in AMBIGUOUS_HTTP_CLIENTS ||
+                                    url.startsWith("/") ||
+                                    url.startsWith("http://", ignoreCase = true) ||
+                                    url.startsWith("https://", ignoreCase = true) ||
+                                    url.contains("://") ||
+                                    BASE_VAR_URL_REGEX.containsMatchIn(url)
+                                )
+                            if (url != null && isValidUrl) {
                                 contracts.add(
                                     ContractEndpoint(
                                         protocol = "REST",
@@ -285,7 +352,10 @@ object PythonAstParser {
             models = models,
             contracts = contracts,
             apiPrefixConstants = apiPrefixConstants,
-            modelParents = modelParents
+            modelParents = modelParents,
+            routerIncludes = routerIncludes,
+            importBindings = importBindings,
+            extraAllowedModels = extraAllowedModels
         )
     }
 
@@ -332,7 +402,7 @@ object PythonAstParser {
                 when {
                     leftStr != null && rightStr != null -> leftStr + rightStr
                     leftStr != null -> if (leftStr.endsWith("/")) "${leftStr}{param}" else leftStr
-                    rightStr != null && rightStr.startsWith("/") -> rightStr
+                    rightStr != null && rightStr.startsWith("/") -> "{base}$rightStr"
                     else -> null
                 }
             }
@@ -438,6 +508,33 @@ object PythonAstParser {
             }
         }
         return null
+    }
+
+    private val EXTRA_ALLOW_REGEX = Regex("""\bextra\s*=\s*['"]allow['"]""")
+
+    private fun hasExtraAllowModelConfig(bytes: ByteArray, bodyNode: TSNode): Boolean {
+        for (i in 0 until bodyNode.namedChildCount) {
+            val stmt = bodyNode.getNamedChild(i)
+            val assignmentNode = when {
+                stmt.type == "assignment" -> stmt
+                stmt.type == "expression_statement" && stmt.namedChildCount > 0 && stmt.getNamedChild(0).type == "assignment" ->
+                    stmt.getNamedChild(0)
+                else -> null
+            }
+            if (assignmentNode != null) {
+                val leftNode = assignmentNode.getChildByFieldName("left")
+                val rightNode = assignmentNode.getChildByFieldName("right")
+                if (!leftNode.isNull && !rightNode.isNull &&
+                    TypeScriptAstParser.sliceText(bytes, leftNode).trim() == "model_config"
+                ) {
+                    val rightText = TypeScriptAstParser.sliceText(bytes, rightNode)
+                    if (EXTRA_ALLOW_REGEX.containsMatchIn(rightText)) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
     }
 
     private fun extractPythonClassFields(bytes: ByteArray, bodyNode: TSNode): Map<String, String> {

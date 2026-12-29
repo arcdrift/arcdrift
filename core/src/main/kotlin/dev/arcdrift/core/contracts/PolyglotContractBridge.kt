@@ -67,6 +67,27 @@ object PolyglotContractBridge {
     private val LEADING_BASE_VARS_PREFIX = Regex("""^(?:\$\{[^}/]+}|\{[^}/]+})+(?=/|[a-zA-Z])""")
     private val COLON_OR_ANGLE_PARAM = Regex("""<[^>/]+>|(?<=/):[a-zA-Z_][a-zA-Z0-9_]*""")
     private val COLLAPSE_SLASHES_REGEX = Regex("/+")
+    private val LOCAL_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]", "host.docker.internal")
+    private val LEADING_TEMPLATE_VAR = Regex("""^\$?\{([^}]+)}""")
+    private val SCREAMING_API_BASE_VAR = Regex("""^\$?\{([A-Z][A-Z0-9_]{2,})}""")
+    private val DYNAMIC_PATH_TEMPLATE = Regex("""\$\{[^}]*[?:][^}]*}|\$\{(?:path|suffix|endpoint|route|searchParams|query)\}$""")
+
+    private fun isUnresolvableExternalOrDynamicConsumer(node: ArcNode, contract: ContractEndpoint): Boolean {
+        if (!contract.protocol.equals("REST", ignoreCase = true)) return false
+        val host = contract.targetHost?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        if (host != null && host !in LOCAL_HOSTS) {
+            return true
+        }
+        val raw = contract.pathOrTopic.trim()
+        val leadMatch = LEADING_TEMPLATE_VAR.find(raw)
+        if (leadMatch != null && (node.kind == NodeKind.PYTHON_CONSUMER || !SCREAMING_API_BASE_VAR.matches(leadMatch.value))) {
+            return true
+        }
+        if (DYNAMIC_PATH_TEMPLATE.containsMatchIn(raw)) {
+            return true
+        }
+        return false
+    }
 
     fun exportProducerManifest(graph: ArcGraph): ContractFederationManifest {
         val exported = mutableListOf<ExportedContractProducer>()
@@ -214,6 +235,9 @@ object PolyglotContractBridge {
                 .map { it.node to it.contract }
 
             if (matchingProducers.isEmpty()) {
+                if (isUnresolvableExternalOrDynamicConsumer(consumerNode, consumerContract)) {
+                    continue
+                }
                 val candidateProducer = findCandidateRouteMismatchProducer(
                     consumerContract,
                     normConsumerPath,
@@ -299,7 +323,9 @@ object PolyglotContractBridge {
                         val producerType = producerContract.dtoFields[expectedField]
                         val targetDtoLabel = producerContract.responseDto ?: producerContract.requestDto ?: producerNode.label
                         if (producerType == null) {
-                            missingFields.add("$expectedField (missing in producer '$targetDtoLabel')")
+                            if (!producerContract.allowsExtraFields) {
+                                missingFields.add("$expectedField (missing in producer '$targetDtoLabel')")
+                            }
                         } else if (!typesCompatible(producerType, expectedType)) {
                             missingFields.add("$expectedField (producer: $producerType vs consumer: $expectedType)")
                         }
@@ -317,9 +343,11 @@ object PolyglotContractBridge {
                         val producerReqType = producerReqFields[expectedReqField]
                         val targetLabel = producerContract.requestDto ?: producerContract.responseDto ?: producerNode.label
                         if (producerReqType == null) {
-                            val candidateMsg = "$expectedReqField (missing in producer request body '$targetLabel')"
-                            if (candidateMsg !in missingFields) {
-                                missingFields.add(candidateMsg)
+                            if (!producerContract.allowsExtraFields) {
+                                val candidateMsg = "$expectedReqField (missing in producer request body '$targetLabel')"
+                                if (candidateMsg !in missingFields) {
+                                    missingFields.add(candidateMsg)
+                                }
                             }
                         } else if (!typesCompatible(producerReqType, expectedReqType)) {
                             val candidateMsg = "$expectedReqField (request body producer: $producerReqType vs consumer: $expectedReqType)"
@@ -543,7 +571,7 @@ object PolyglotContractBridge {
                 (if (sameLength) 4 else 0) +
                 (sharedSegments * 2) +
                 (if (leafMatches) 6 else 0)
-            if (score >= 6 && score > bestScore) {
+            if (score >= 8 && score > bestScore) {
                 bestScore = score
                 bestPair = entry.node to entry.contract
             }
@@ -600,7 +628,7 @@ object PolyglotContractBridge {
         var changed = true
         while (changed) {
             changed = false
-            for (suffix in listOf("dto", "model", "response", "request", "payload", "entity", "record", "public", "create", "update", "enum", "vo")) {
+            for (suffix in listOf("dto", "model", "response", "request", "payload", "entity", "record", "public", "create", "update", "enum", "vo", "form")) {
                 if (s.endsWith(suffix) && s.length > suffix.length + 1) {
                     s = s.removeSuffix(suffix)
                     changed = true
@@ -696,7 +724,8 @@ object PolyglotContractBridge {
             }
             val angleWrappers = listOf(
                 "Array<", "ReadonlyArray<", "List<", "MutableList<", "Set<", "MutableSet<",
-                "Collection<", "MutableCollection<", "Iterable<", "MutableIterable<", "Optional<"
+                "Collection<", "MutableCollection<", "Iterable<", "MutableIterable<", "Optional<",
+                "Partial<", "Required<", "Readonly<"
             )
             if (angleWrappers.any { s.startsWith(it, ignoreCase = true) } && s.endsWith(">")) {
                 s = extractPrimaryNonNullBranch(s.substringAfter('<').removeSuffix(">").trim())
@@ -704,6 +733,12 @@ object PolyglotContractBridge {
             }
             if (s.endsWith("?")) {
                 s = s.removeSuffix("?").trim()
+                changed = true
+            }
+            if ((s.startsWith("'") && s.endsWith("'") && s.length >= 2) ||
+                (s.startsWith("\"") && s.endsWith("\"") && s.length >= 2)
+            ) {
+                s = s.substring(1, s.length - 1).trim()
                 changed = true
             }
         }
@@ -714,6 +749,18 @@ object PolyglotContractBridge {
         val unwrapped = unwrapCollectionAndNullabilityCasing(raw)
         val lower = unwrapped.lowercase()
         if (lower.startsWith("(typeof ") || lower.startsWith("keyof ")) return "any"
+        if (lower.startsWith("{") && lower.endsWith("}")) return "any"
+        if (lower.startsWith("literal[") && lower.endsWith("]")) return "string"
+        if (splitTopLevelUnion(raw).let { branches ->
+                branches.size >= 2 && branches.all { b ->
+                    b in setOf("null", "undefined", "None") ||
+                        (b.startsWith("'") && b.endsWith("'")) ||
+                        (b.startsWith("\"") && b.endsWith("\""))
+                }
+            }
+        ) {
+            return "string"
+        }
         if (lower.startsWith("dict[") ||
             lower.startsWith("mapping[") ||
             lower.startsWith("mutablemapping[") ||
@@ -726,6 +773,7 @@ object PolyglotContractBridge {
         }
         return when (lower) {
             "string", "str", "charsequence", "uuid", "uuid.uuid", "emailstr", "pydantic.emailstr",
+            "secretstr", "pydantic.secretstr",
             "instant", "localdate", "localdatetime", "zoneddatetime", "offsetdatetime",
             "date", "datetime", "utcdatetime", "dayjs.dayjs", "dayjs", "moment" -> "string"
             "int", "integer", "int32", "int64", "long", "double", "float", "float32", "float64",

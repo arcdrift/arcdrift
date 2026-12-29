@@ -6,6 +6,7 @@ import dev.arcdrift.core.ast.JavaAstExtractor
 import dev.arcdrift.core.ast.JvmParsedFileAst
 import dev.arcdrift.core.ast.KotlinAstParser
 import dev.arcdrift.core.ast.PyParsedFileAst
+import dev.arcdrift.core.ast.PyRouterInclude
 import dev.arcdrift.core.ast.PythonAstParser
 import dev.arcdrift.core.ast.TsParsedFileAst
 import dev.arcdrift.core.ast.TypeScriptAstParser
@@ -114,12 +115,17 @@ object PolyglotRepoScanner {
         }
         val tsTypeDefinitions = linkedMapOf<String, Map<String, String>>()
         val tsTypeParents = linkedMapOf<String, MutableList<String>>()
+        val tsStringConstants = linkedMapOf<String, String>()
         val tsSdkMethods = linkedMapOf<String, ContractEndpoint>()
         val ambiguousBareSdkMethods = mutableSetOf<String>()
         val tsSdkCallsByNodeId = linkedMapOf<String, List<Pair<String, String>>>()
         val pyModelDefinitions = linkedMapOf<String, Map<String, String>>()
+        val ambiguousPyModelNames = mutableSetOf<String>()
+        val pyExtraAllowedModels = mutableSetOf<String>()
         val pyModelParents = linkedMapOf<String, MutableList<String>>()
         val pyApiPrefixes = linkedMapOf<String, String>()
+        val pyRouterIncludes = mutableListOf<Pair<String, PyRouterInclude>>()
+        val pyImportBindingsByNodeId = linkedMapOf<String, Map<String, String>>()
         val scannedJvmClasses = mutableListOf<ScannedJvmClassRecord>()
         val tsImportsByNodeId = linkedMapOf<String, Pair<String, List<String>>>()
         val pyImportsByNodeId = linkedMapOf<String, List<String>>()
@@ -194,6 +200,7 @@ object PolyglotRepoScanner {
                 }
                 is ParsedSourceFile.TypeScript -> {
                     val tsAst = parsed.ast
+                    tsStringConstants.putAll(tsAst.stringConstants)
                     for ((tName, tFields) in tsAst.types) {
                         if (!tName.endsWith("Props", ignoreCase = true) && !tName.endsWith("State", ignoreCase = true)) {
                             tsTypeDefinitions[tName] = tFields
@@ -243,11 +250,24 @@ object PolyglotRepoScanner {
                 }
                 is ParsedSourceFile.Python -> {
                     val pyAst = parsed.ast
-                    pyModelDefinitions.putAll(pyAst.models)
+                    pyExtraAllowedModels.addAll(pyAst.extraAllowedModels)
+                    for ((mName, mFields) in pyAst.models) {
+                        if (mName in pyModelDefinitions && pyModelDefinitions[mName] != mFields) {
+                            ambiguousPyModelNames.add(mName)
+                        }
+                        pyModelDefinitions[mName] = mFields
+                    }
                     for ((childName, parents) in pyAst.modelParents) {
                         pyModelParents.getOrPut(childName) { mutableListOf() }.addAll(parents)
                     }
                     pyApiPrefixes.putAll(pyAst.apiPrefixConstants)
+                    val pyNodeId = "py." + parsed.relPath.removeSuffix(".py").replace('/', '.')
+                    if (pyAst.importBindings.isNotEmpty()) {
+                        pyImportBindingsByNodeId[pyNodeId] = pyAst.importBindings
+                    }
+                    for (inc in pyAst.routerIncludes) {
+                        pyRouterIncludes.add(pyNodeId to inc)
+                    }
                     val filteredContracts = if (ignoreConfig.isEmpty) {
                         pyAst.contracts
                     } else {
@@ -293,6 +313,12 @@ object PolyglotRepoScanner {
             .flatMap { rec -> rec.classAst.methods.map { it.name } }
             .toSet() + supplementalJvmMethodNames
 
+        val pyRouterPrefixesByNodeId = resolvePyRouterIncludePrefixes(
+            pyRouterIncludes = pyRouterIncludes,
+            pyImportBindingsByNodeId = pyImportBindingsByNodeId,
+            nodesById = nodesById
+        )
+
         RepoContractEnricher.enrichPolyglotContracts(
             nodesById = nodesById,
             tsTypeDefinitions = tsTypeDefinitions,
@@ -301,7 +327,11 @@ object PolyglotRepoScanner {
             pyModelDefinitions = pyModelDefinitions,
             pyApiPrefixes = pyApiPrefixes,
             openApiOperations = openApiOperations,
-            implementedJvmMethodNames = implementedJvmMethodNames
+            implementedJvmMethodNames = implementedJvmMethodNames,
+            tsStringConstants = tsStringConstants,
+            pyRouterPrefixesByNodeId = pyRouterPrefixesByNodeId,
+            ambiguousPyModelNames = ambiguousPyModelNames,
+            pyExtraAllowedModels = pyExtraAllowedModels
         )
 
         if (!ignoreConfig.isEmpty) {
@@ -350,6 +380,41 @@ object PolyglotRepoScanner {
 
     fun unwrapPrimaryDtoType(rawType: String): String =
         AstTypeUnwrapper.unwrapPrimaryDtoString(rawType)
+
+    private fun resolvePyRouterIncludePrefixes(
+        pyRouterIncludes: List<Pair<String, PyRouterInclude>>,
+        pyImportBindingsByNodeId: Map<String, Map<String, String>>,
+        nodesById: Map<String, ArcNode>
+    ): Map<String, String> {
+        if (pyRouterIncludes.isEmpty()) return emptyMap()
+        val pyNodeIds = nodesById.entries
+            .filter { it.value.source?.language == "python" }
+            .map { it.key }
+        if (pyNodeIds.isEmpty()) return emptyMap()
+
+        val resolved = linkedMapOf<String, String>()
+        for ((callerNodeId, inc) in pyRouterIncludes) {
+            val bindings = pyImportBindingsByNodeId[callerNodeId].orEmpty()
+            val targetExpr = inc.targetExpr.trim()
+            val firstIdent = targetExpr.substringBefore('.')
+            val remainder = if ('.' in targetExpr) "." + targetExpr.substringAfter('.') else ""
+            val bound = bindings[firstIdent]
+            val fqExpr = if (bound != null) bound + remainder else targetExpr
+            val candidateMod = fqExpr
+                .removeSuffix(".router")
+                .removeSuffix(".app")
+                .trim('.')
+            if (candidateMod.isEmpty()) continue
+            val matchedNodeId = pyNodeIds.firstOrNull { id ->
+                val modId = id.removePrefix("py.").removeSuffix(".__init__")
+                modId == candidateMod || modId.endsWith(".$candidateMod")
+            }
+            if (matchedNodeId != null) {
+                resolved[matchedNodeId] = inc.prefix
+            }
+        }
+        return resolved
+    }
 
     private fun propagateJvmSuperclassDtoFields(
         scannedJvmClasses: List<ScannedJvmClassRecord>,

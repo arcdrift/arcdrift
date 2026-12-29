@@ -12,6 +12,21 @@ import dev.arcdrift.core.model.NodeKind
 internal object RepoContractEnricher {
 
     private val OPENAPI_DATA_WRAPPER_KEYS = setOf("body", "path", "query", "url", "headers")
+    private val LEADING_TS_CONST_VAR = Regex("""^\$\{([A-Z][A-Z0-9_]{2,})}""")
+
+    private fun expandTsBaseConstants(rawPath: String, tsStringConstants: Map<String, String>): String {
+        if (tsStringConstants.isEmpty() || !rawPath.startsWith("\${")) return rawPath
+        var current = rawPath
+        val seen = mutableSetOf<String>()
+        repeat(4) {
+            val match = LEADING_TS_CONST_VAR.find(current) ?: return current
+            val varName = match.groupValues[1]
+            if (!seen.add(varName)) return current
+            val replacement = tsStringConstants[varName] ?: return current
+            current = replacement + current.substring(match.range.last + 1)
+        }
+        return current
+    }
 
     fun resolveTsDtoAndFields(
         rawDtoName: String?,
@@ -91,7 +106,11 @@ internal object RepoContractEnricher {
         pyModelDefinitions: Map<String, Map<String, String>>,
         pyApiPrefixes: Map<String, String>,
         openApiOperations: Map<String, Pair<String, String>>,
-        implementedJvmMethodNames: Set<String>
+        implementedJvmMethodNames: Set<String>,
+        tsStringConstants: Map<String, String> = emptyMap(),
+        pyRouterPrefixesByNodeId: Map<String, String> = emptyMap(),
+        ambiguousPyModelNames: Set<String> = emptySet(),
+        pyExtraAllowedModels: Set<String> = emptySet()
     ) {
         val pyGlobalApiPrefix = pyApiPrefixes["API_V1_STR"] ?: pyApiPrefixes.values.firstOrNull()
 
@@ -120,7 +139,13 @@ internal object RepoContractEnricher {
                         c.requestDtoFields,
                         tsTypeDefinitions
                     )
+                    val expandedPath = if (c.protocol.equals("REST", ignoreCase = true)) {
+                        expandTsBaseConstants(c.pathOrTopic, tsStringConstants)
+                    } else {
+                        c.pathOrTopic
+                    }
                     c.copy(
+                        pathOrTopic = expandedPath,
                         requestDto = resolvedReqDto,
                         responseDto = resolvedDto,
                         dtoFields = if (resolvedFields.isNotEmpty() || resolvedDto != c.responseDto) resolvedFields else c.dtoFields,
@@ -129,28 +154,34 @@ internal object RepoContractEnricher {
                 }
                 nodesById[id] = node.copy(contracts = combinedContracts)
             } else if ((node.kind == NodeKind.PYTHON_CONSUMER || node.source?.language == "python") && node.contracts.isNotEmpty()) {
+                val mountedRouterPrefix = pyRouterPrefixesByNodeId[id]
+                val effectivePrefix = mountedRouterPrefix ?: pyGlobalApiPrefix
                 val updatedContracts = node.contracts.map { c ->
                     val dtoName = c.responseDto?.let { AstTypeUnwrapper.unwrapPrimaryDtoString(it).ifEmpty { it } }
-                    val enrichedFields = if (dtoName != null && dtoName in pyModelDefinitions) {
+                    val enrichedFields = if (dtoName != null && dtoName in pyModelDefinitions && dtoName !in ambiguousPyModelNames) {
                         pyModelDefinitions[dtoName].orEmpty().ifEmpty { c.dtoFields }
                     } else {
                         c.dtoFields
                     }
                     val reqDtoName = c.requestDto?.let { AstTypeUnwrapper.unwrapPrimaryDtoString(it).ifEmpty { it } }
-                    val enrichedReqFields = if (reqDtoName != null && reqDtoName in pyModelDefinitions) {
+                    val enrichedReqFields = if (reqDtoName != null && reqDtoName in pyModelDefinitions && reqDtoName !in ambiguousPyModelNames) {
                         pyModelDefinitions[reqDtoName].orEmpty().ifEmpty { c.requestDtoFields }
                     } else {
                         c.requestDtoFields
                     }
-                    val normPrefix = "/" + pyGlobalApiPrefix.orEmpty().trim('/')
+                    val allowsExtra = c.allowsExtraFields ||
+                        (dtoName != null && dtoName in pyExtraAllowedModels) ||
+                        (reqDtoName != null && reqDtoName in pyExtraAllowedModels)
+                    val normPrefix = "/" + effectivePrefix.orEmpty().trim('/')
                     val normPath = "/" + c.pathOrTopic.trimStart('/')
                     val enrichedPath = if (c.protocol.equals("REST", ignoreCase = true) &&
                         c.role == "PRODUCER" &&
-                        !pyGlobalApiPrefix.isNullOrEmpty() &&
+                        !effectivePrefix.isNullOrEmpty() &&
                         normPath != normPrefix &&
                         !normPath.startsWith("$normPrefix/")
                     ) {
-                        ("/$pyGlobalApiPrefix/${c.pathOrTopic}").replace(Regex("/+"), "/")
+                        ("/$effectivePrefix/${c.pathOrTopic}").replace(Regex("/+"), "/")
+                            .let { if (it.length > 1) it.removeSuffix("/") else it }
                     } else {
                         c.pathOrTopic
                     }
@@ -159,7 +190,8 @@ internal object RepoContractEnricher {
                         requestDto = reqDtoName,
                         pathOrTopic = enrichedPath,
                         dtoFields = enrichedFields,
-                        requestDtoFields = enrichedReqFields
+                        requestDtoFields = enrichedReqFields,
+                        allowsExtraFields = allowsExtra
                     )
                 }
                 nodesById[id] = node.copy(contracts = updatedContracts)

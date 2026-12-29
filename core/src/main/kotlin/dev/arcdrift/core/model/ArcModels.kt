@@ -83,7 +83,8 @@ data class ContractEndpoint(
     val responseDto: String? = null,
     val dtoFields: Map<String, String> = emptyMap(), // fieldName -> typeName
     val requestDtoFields: Map<String, String> = emptyMap(), // request payload fieldName -> typeName
-    val targetHost: String? = null // optional external hostname extracted from absolute HTTP/HTTPS consumer URLs
+    val targetHost: String? = null, // optional external hostname extracted from absolute HTTP/HTTPS consumer URLs
+    val allowsExtraFields: Boolean = false // e.g. Pydantic `ConfigDict(extra='allow')`
 )
 
 /**

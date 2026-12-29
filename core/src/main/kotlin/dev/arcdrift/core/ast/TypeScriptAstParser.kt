@@ -15,7 +15,8 @@ data class TsParsedFileAst(
     val contracts: List<ContractEndpoint>,
     val sdkMethods: Map<String, ContractEndpoint> = emptyMap(),
     val sdkCalls: List<Pair<String, String>> = emptyList(),
-    val typeParents: Map<String, List<String>> = emptyMap()
+    val typeParents: Map<String, List<String>> = emptyMap(),
+    val stringConstants: Map<String, String> = emptyMap()
 )
 
 /**
@@ -25,8 +26,10 @@ data class TsParsedFileAst(
 object TypeScriptAstParser {
 
     private val HTTP_VERBS = setOf("get", "post", "put", "delete", "patch")
+    private val VALID_HTTP_METHODS = setOf("get", "post", "put", "delete", "patch", "head", "options")
     private val HTTP_CLIENT_RECEIVERS = setOf("axios", "api", "client", "http", "httpClient", "this.http", "this.api", "this.client")
-    private val OBJECT_CONFIG_CALLS = setOf("useApiQuery", "useApiMutation", "useQueryApi", "axios", "request")
+    private val OBJECT_CONFIG_CALLS = setOf("useApiQuery", "useApiMutation", "useQueryApi", "axios")
+    private val SCREAMING_CONST_REGEX = Regex("""^[A-Z][A-Z0-9_]{2,}$""")
 
     private val TS_LANGUAGE = TreeSitterTypescript()
     private val TSX_LANGUAGE = TreeSitterTsx()
@@ -234,6 +237,7 @@ object TypeScriptAstParser {
 
                         // Extract URL (preferring explicit `{ url: '...' }` option over non-URL cache keys like `useApiQuery('orders-key', { url: '/v1/orders' })`)
                         var url: String? = null
+                        var hasDynamicMethod = false
                         for (i in 0 until argsNode.namedChildCount) {
                             val arg = argsNode.getNamedChild(i)
                             if (arg.type == "object") {
@@ -244,6 +248,8 @@ object TypeScriptAstParser {
                                 val methodOpt = extractMethodFromOptionsObject(bytes, arg)
                                 if (methodOpt != null) {
                                     verb = methodOpt.uppercase()
+                                } else if (hasMethodOptionProperty(bytes, arg)) {
+                                    hasDynamicMethod = true
                                 }
                             } else if (url == null) {
                                 val candidateUrl = extractUrlExpression(bytes, arg, stringVars)
@@ -260,12 +266,11 @@ object TypeScriptAstParser {
                             }
                         }
 
-                        if (url != null) {
+                        if (url != null && !hasDynamicMethod) {
                             val enclosingPromiseDto = findEnclosingFunctionPromiseType(bytes, node)
                             val resolvedDto = when {
                                 explicitGenericDto != null && explicitGenericDto in tsTypes -> explicitGenericDto
                                 enclosingPromiseDto != null && enclosingPromiseDto in tsTypes -> enclosingPromiseDto
-                                singleCandidateDtoType != null -> singleCandidateDtoType
                                 else -> explicitGenericDto ?: enclosingPromiseDto
                             }
                             val dtoFields = resolvedDto?.let { tsTypes[it] }.orEmpty()
@@ -324,13 +329,34 @@ object TypeScriptAstParser {
             }
         }
 
+        if (singleCandidateDtoType != null) {
+            val singleFields = tsTypes[singleCandidateDtoType].orEmpty()
+            if (contracts.size == 1 && sdkMethods.isEmpty() && contracts[0].responseDto == null) {
+                contracts[0] = contracts[0].copy(responseDto = singleCandidateDtoType, dtoFields = singleFields)
+            } else if (contracts.isEmpty() && sdkMethods.size == 1) {
+                val (k, v) = sdkMethods.entries.first()
+                if (v.responseDto == null) {
+                    sdkMethods[k] = v.copy(responseDto = singleCandidateDtoType, dtoFields = singleFields)
+                }
+            }
+        }
+
+        val stringConstants = stringVars.filter { (name, value) ->
+            SCREAMING_CONST_REGEX.matches(name) &&
+                (value.startsWith("/") ||
+                    value.startsWith("http://", ignoreCase = true) ||
+                    value.startsWith("https://", ignoreCase = true) ||
+                    value.startsWith("\${"))
+        }
+
         return TsParsedFileAst(
             importPaths = importPaths,
             types = tsTypes,
             contracts = contracts,
             sdkMethods = sdkMethods,
             sdkCalls = sdkCalls,
-            typeParents = tsTypeParents
+            typeParents = tsTypeParents,
+            stringConstants = stringConstants
         )
     }
 
@@ -474,6 +500,26 @@ object TypeScriptAstParser {
         return null
     }
 
+    private fun hasMethodOptionProperty(bytes: ByteArray, objNode: TSNode): Boolean {
+        for (i in 0 until objNode.namedChildCount) {
+            val child = objNode.getNamedChild(i)
+            when (child.type) {
+                "pair" -> {
+                    val keyNode = child.getChildByFieldName("key")
+                    if (!keyNode.isNull && unquoteTsString(sliceText(bytes, keyNode)).trim() == "method") {
+                        return true
+                    }
+                }
+                "shorthand_property_identifier" -> {
+                    if (sliceText(bytes, child).trim() == "method") {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     private fun extractMethodFromOptionsObject(bytes: ByteArray, objNode: TSNode): String? {
         for (i in 0 until objNode.namedChildCount) {
             val pair = objNode.getNamedChild(i)
@@ -483,7 +529,13 @@ object TypeScriptAstParser {
                 if (!keyNode.isNull && !valNode.isNull) {
                     val key = unquoteTsString(sliceText(bytes, keyNode)).trim()
                     if (key == "method") {
-                        return unquoteTsString(sliceText(bytes, valNode)).trim()
+                        if (valNode.type == "string" || valNode.type == "template_string") {
+                            val candidate = unquoteTsString(sliceText(bytes, valNode)).trim()
+                            if (candidate.lowercase() in VALID_HTTP_METHODS) {
+                                return candidate
+                            }
+                        }
+                        return null
                     }
                 }
             }
