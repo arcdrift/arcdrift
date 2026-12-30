@@ -29,8 +29,11 @@ object PolyglotRepoScanner {
     private val IGNORED_DIRS = setOf(
         ".git", ".gradle", ".gradle-user-home", ".idea", ".arcdrift", ".arcdrift-registry",
         "build", "dist", "node_modules", "target", "out", "__pycache__",
-        "tests", "test", "e2e", "cypress", "playwright", "mocks", "__mocks__",
-        "stress-test", "stress-tests", "load-test", "load-tests", "__stories__"
+        "cypress", "playwright"
+    )
+    private val NON_PROD_DIR_REGEX = Regex(
+        """(?:^|[-_])(?:tests?|e2e|mocks?|fixtures?|stories|storybooks?)(?:$|[-_])""",
+        RegexOption.IGNORE_CASE
     )
 
     private sealed class ParsedSourceFile(val relPath: String, val file: File, val lineCount: Int) {
@@ -530,7 +533,7 @@ object PolyglotRepoScanner {
     }
 
     private fun isSafeWalkDir(dir: File, rootDir: File, visited: MutableSet<String>): Boolean {
-        if (dir.name in IGNORED_DIRS) return false
+        if (dir != rootDir && (dir.name in IGNORED_DIRS || NON_PROD_DIR_REGEX.containsMatchIn(dir.name))) return false
         if (dir != rootDir && runCatching { Files.isSymbolicLink(dir.toPath()) }.getOrDefault(false)) return false
         val canonical = runCatching { dir.canonicalPath }.getOrNull() ?: return false
         return visited.add(canonical)

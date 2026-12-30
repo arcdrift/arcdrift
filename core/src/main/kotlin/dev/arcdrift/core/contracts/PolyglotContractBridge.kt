@@ -68,7 +68,7 @@ object PolyglotContractBridge {
     private val COLON_OR_ANGLE_PARAM = Regex("""<[^>/]+>|(?<=/):[a-zA-Z_][a-zA-Z0-9_]*""")
     private val COLLAPSE_SLASHES_REGEX = Regex("/+")
     private val LOCAL_HOSTS = setOf("localhost", "127.0.0.1", "0.0.0.0", "::1", "[::1]", "host.docker.internal")
-    private val LEADING_TEMPLATE_VAR = Regex("""^\$?\{([^}]+)}""")
+    private val LEADING_TEMPLATE_VAR = Regex("""^(?:\$?\{([^}]*)}|%[sd])""")
     private val SCREAMING_API_BASE_VAR = Regex("""^\$?\{([A-Z][A-Z0-9_]{2,})}""")
     private val DYNAMIC_PATH_TEMPLATE = Regex("""\$\{[^}]*[?:][^}]*}|\$\{(?:path|suffix|endpoint|route|searchParams|query)\}$""")
 
@@ -581,8 +581,7 @@ object PolyglotContractBridge {
             val prodDto = entry.contract.responseDto
             val sameDto = !consDto.isNullOrEmpty() &&
                 !prodDto.isNullOrEmpty() &&
-                (consDto.equals(prodDto, ignoreCase = true) ||
-                    typesCompatible(prodDto, consDto))
+                sameNamedSchema(prodDto, consDto)
             val sameLength = prodSegments.size == consumerSegments.size && prodSegments.isNotEmpty()
             var sharedSegments = 0
             val minLen = minOf(prodSegments.size, consumerSegments.size)
@@ -621,6 +620,30 @@ object PolyglotContractBridge {
         return false
     }
 
+    private val NON_NAMED_TYPES = setOf("any", "string", "number", "boolean", "array", "void", "null", "undefined", "none")
+
+    private fun dtoNamesMatch(consDto: String, normProd: String, normCons: String): Boolean {
+        val rawClientElem = unwrapCollectionAndNullabilityCasing(consDto)
+        val hasTsInterfacePrefix = rawClientElem.length >= 2 &&
+            rawClientElem[0] == 'I' &&
+            rawClientElem[1].isUpperCase()
+        val cleanProd = stripDtoAffixes(normProd)
+        val cleanCons = stripDtoAffixes(if (hasTsInterfacePrefix) normCons.removePrefix("i") else normCons)
+        return cleanProd.isNotEmpty() && cleanCons.isNotEmpty() && cleanProd == cleanCons
+    }
+
+    /**
+     * Strict named-schema identity predicate for candidate endpoint ranking.
+     * Unlike [typesCompatible], wildcard/dynamic/map/primitive types (`any`, `dict[...]`, `Record<...>`, `string`, etc.)
+     * never count as matching schemas.
+     */
+    private fun sameNamedSchema(prodDto: String, consDto: String): Boolean {
+        val normProd = normalizePrimitiveType(prodDto)
+        val normCons = normalizePrimitiveType(consDto)
+        if (normProd in NON_NAMED_TYPES || normCons in NON_NAMED_TYPES) return false
+        return normProd == normCons || dtoNamesMatch(consDto, normProd, normCons)
+    }
+
     internal fun typesCompatible(jvmType: String, clientType: String): Boolean {
         val jvmIsArray = isCollectionOrArrayType(jvmType)
         val clientIsArray = isCollectionOrArrayType(clientType)
@@ -640,14 +663,7 @@ object PolyglotContractBridge {
         if (normJvm == normClient) return true
 
         // Nested DTO reference compatibility (e.g. BankAccountDTO <-> IBankAccount, Array<IBankAccount> <-> List<BankAccountDTO>)
-        val rawClientElem = unwrapCollectionAndNullabilityCasing(clientType)
-        val hasTsInterfacePrefix = rawClientElem.length >= 2 &&
-            rawClientElem[0] == 'I' &&
-            rawClientElem[1].isUpperCase()
-        val cleanJvmDto = stripDtoAffixes(normJvm)
-        val baseClientDto = if (hasTsInterfacePrefix) normClient.removePrefix("i") else normClient
-        val cleanClientDto = stripDtoAffixes(baseClientDto)
-        return cleanJvmDto.isNotEmpty() && cleanClientDto.isNotEmpty() && cleanJvmDto == cleanClientDto
+        return dtoNamesMatch(clientType, normJvm, normClient)
     }
 
     private fun stripDtoAffixes(lowerName: String): String {

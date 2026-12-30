@@ -7,7 +7,7 @@ plugins {
 
 allprojects {
     group = "dev.arcdrift"
-    version = providers.gradleProperty("arcdriftVersion").getOrElse("0.1.4")
+    version = providers.gradleProperty("arcdriftVersion").getOrElse("0.1.5")
 
     repositories {
         mavenCentral()

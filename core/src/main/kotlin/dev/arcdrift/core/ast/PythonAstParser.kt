@@ -33,9 +33,27 @@ object PythonAstParser {
 
     private val HTTP_CLIENTS = setOf("requests", "httpx", "client", "session")
     private val AMBIGUOUS_HTTP_CLIENTS = setOf("client", "session")
+    private val HTTP_CLIENT_IMPORTS = setOf("requests", "httpx", "aiohttp", "urllib3")
+    private val NON_HTTP_CLIENT_IMPORTS = setOf("redis", "sqlalchemy", "socketio", "pymongo", "boto3")
+    private val HTTP_ROUTER_CONSTRUCTORS = setOf("APIRouter", "FastAPI", "Namespace", "Blueprint", "Flask")
+    private val ROUTE_PREFIX_KWARGS = setOf("prefix", "url_prefix", "path")
+    private val MOUNT_PREFIX_KWARGS = mapOf(
+        "include_router" to "prefix",
+        "register_blueprint" to "url_prefix",
+        "add_namespace" to "path"
+    )
     private val HTTP_VERBS = setOf("get", "post", "put", "delete", "patch")
     private val FASTAPI_ROUTERS = setOf("app", "router")
     private val BASE_VAR_URL_REGEX = Regex("""^\{[^}/]+}/""")
+    private val COLLAPSE_SLASHES_REGEX = Regex("/+")
+
+    private fun joinPyRoutePath(routerBase: String, path: String): String =
+        if (routerBase.isNotEmpty()) {
+            ("/$routerBase/$path").replace(COLLAPSE_SLASHES_REGEX, "/")
+                .let { if (it.length > 1) it.removeSuffix("/") else it }
+        } else {
+            path
+        }
 
     private val PY_LANGUAGE = TreeSitterPython()
     private val PY_PARSER: ThreadLocal<TSParser> = ThreadLocal.withInitial {
@@ -169,7 +187,7 @@ object PythonAstParser {
                             val argsNode = rightNode.getChildByFieldName("arguments")
                             if (!fnNode.isNull && !argsNode.isNull) {
                                 val fnText = TypeScriptAstParser.sliceText(bytes, fnNode).trim()
-                                if (fnText.endsWith("APIRouter") || fnText.endsWith("FastAPI")) {
+                                if (HTTP_ROUTER_CONSTRUCTORS.any { fnText.endsWith(it) }) {
                                     routerVars.add(varName)
                                     for (j in 0 until argsNode.namedChildCount) {
                                         val arg = argsNode.getNamedChild(j)
@@ -177,10 +195,10 @@ object PythonAstParser {
                                             val kNode = arg.getChildByFieldName("name")
                                             val vNode = arg.getChildByFieldName("value")
                                             if (!kNode.isNull && !vNode.isNull &&
-                                                TypeScriptAstParser.sliceText(bytes, kNode).trim() == "prefix"
+                                                TypeScriptAstParser.sliceText(bytes, kNode).trim() in ROUTE_PREFIX_KWARGS
                                             ) {
                                                 val prefixVal = extractPyUrlExpression(bytes, vNode, stringVars)
-                                                if (!prefixVal.isNullOrEmpty()) {
+                                                if (!prefixVal.isNullOrEmpty() && prefixVal != "/") {
                                                     routerPrefixes[varName] = prefixVal
                                                 }
                                             }
@@ -220,6 +238,9 @@ object PythonAstParser {
         val nonEmptyModels = models.filterValues { it.isNotEmpty() }
         val defaultModelName = nonEmptyModels.keys.singleOrNull()
         val defaultModelFields = defaultModelName?.let { nonEmptyModels[it] }.orEmpty()
+        val importedRoots = importModules.map { it.substringBefore('.').lowercase() }.toSet()
+        val importsHttpLib = importedRoots.any { it in HTTP_CLIENT_IMPORTS }
+        val importsOnlyNonHttpClient = !importsHttpLib && importedRoots.any { it in NON_HTTP_CLIENT_IMPORTS }
 
         // Pass 2: Walk Tree-sitter Python AST for `decorator` (FastAPI routes) and `call` (requests/httpx client calls)
         TypeScriptAstParser.walkTree(root) { node ->
@@ -257,13 +278,7 @@ object PythonAstParser {
                                         }
                                     }
                                     if (path != null) {
-                                        val routerBase = routerPrefixes[routerPrefix].orEmpty()
-                                        val fullPath = if (routerBase.isNotEmpty()) {
-                                            ("/$routerBase/$path").replace(Regex("/+"), "/")
-                                                .let { if (it.length > 1) it.removeSuffix("/") else it }
-                                        } else {
-                                            path
-                                        }
+                                        val fullPath = joinPyRoutePath(routerPrefixes[routerPrefix].orEmpty(), path)
                                         val fnReturnModel = extractDecoratedFunctionReturnModel(bytes, node)
                                         val fnRequestModel = if (verbPart in setOf("post", "put", "patch")) {
                                             extractDecoratedFunctionRequestModel(bytes, node, models, fullPath)
@@ -282,6 +297,82 @@ object PythonAstParser {
                                             )
                                         )
                                     }
+                                } else if (verbPart == "route" && (
+                                        isKnownRouter ||
+                                            routerPrefix.endsWith("_ns", ignoreCase = true) ||
+                                            routerPrefix.endsWith("_bp", ignoreCase = true) ||
+                                            routerPrefix == "bp"
+                                        )
+                                ) {
+                                    var path: String? = null
+                                    val declaredMethods = mutableListOf<String>()
+                                    for (j in 0 until argsNode.namedChildCount) {
+                                        val arg = argsNode.getNamedChild(j)
+                                        when (arg.type) {
+                                            "string" -> if (path == null) path = extractPyUrlExpression(bytes, arg, stringVars)
+                                            "keyword_argument" -> {
+                                                val kNode = arg.getChildByFieldName("name")
+                                                val vNode = arg.getChildByFieldName("value")
+                                                if (!kNode.isNull && !vNode.isNull &&
+                                                    TypeScriptAstParser.sliceText(bytes, kNode).trim() == "methods"
+                                                ) {
+                                                    for (mIdx in 0 until vNode.namedChildCount) {
+                                                        val mNode = vNode.getNamedChild(mIdx)
+                                                        if (mNode.type == "string") {
+                                                            val m = unquotePyString(TypeScriptAstParser.sliceText(bytes, mNode)).trim().lowercase()
+                                                            if (m in HTTP_VERBS) declaredMethods.add(m.uppercase())
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (path != null) {
+                                        val fullPath = joinPyRoutePath(routerPrefixes[routerPrefix].orEmpty(), path)
+                                        val parent = node.parent
+                                        val defNode = if (!parent.isNull && parent.type == "decorated_definition") {
+                                            parent.getChildByFieldName("definition")
+                                        } else null
+                                        if (defNode != null && !defNode.isNull && defNode.type == "class_definition") {
+                                            val classBody = defNode.getChildByFieldName("body")
+                                            if (!classBody.isNull) {
+                                                for (sIdx in 0 until classBody.namedChildCount) {
+                                                    val stmt = classBody.getNamedChild(sIdx)
+                                                    val fnDef = when (stmt.type) {
+                                                        "function_definition" -> stmt
+                                                        "decorated_definition" -> stmt.getChildByFieldName("definition")
+                                                        else -> null
+                                                    }
+                                                    if (fnDef != null && !fnDef.isNull && fnDef.type == "function_definition") {
+                                                        val nameNode = fnDef.getChildByFieldName("name")
+                                                        val mName = if (!nameNode.isNull) TypeScriptAstParser.sliceText(bytes, nameNode).trim().lowercase() else ""
+                                                        if (mName in HTTP_VERBS) {
+                                                            contracts.add(
+                                                                ContractEndpoint(
+                                                                    protocol = "REST",
+                                                                    methodOrAction = mName.uppercase(),
+                                                                    pathOrTopic = fullPath,
+                                                                    role = "PRODUCER"
+                                                                )
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if (defNode != null && !defNode.isNull && defNode.type == "function_definition") {
+                                            val verbs = declaredMethods.ifEmpty { listOf("GET") }
+                                            for (v in verbs) {
+                                                contracts.add(
+                                                    ContractEndpoint(
+                                                        protocol = "REST",
+                                                        methodOrAction = v,
+                                                        pathOrTopic = fullPath,
+                                                        role = "PRODUCER"
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -292,7 +383,8 @@ object PythonAstParser {
                     val argsNode = node.getChildByFieldName("arguments")
                     if (!fnNode.isNull && !argsNode.isNull) {
                         val (clientPrefix, verbPart) = extractPyAttributeReceiverAndName(bytes, fnNode)
-                        if (verbPart == "include_router" && argsNode.namedChildCount > 0) {
+                        val mountPrefixKey = MOUNT_PREFIX_KWARGS[verbPart]
+                        if (mountPrefixKey != null && argsNode.namedChildCount > 0) {
                             val targetArg = argsNode.getNamedChild(0)
                             val targetExpr = if (targetArg.type != "keyword_argument") {
                                 TypeScriptAstParser.sliceText(bytes, targetArg).trim()
@@ -304,16 +396,18 @@ object PythonAstParser {
                                     val kNode = arg.getChildByFieldName("name")
                                     val vNode = arg.getChildByFieldName("value")
                                     if (!kNode.isNull && !vNode.isNull &&
-                                        TypeScriptAstParser.sliceText(bytes, kNode).trim() == "prefix"
+                                        TypeScriptAstParser.sliceText(bytes, kNode).trim() == mountPrefixKey
                                     ) {
                                         prefixVal = extractPyUrlExpression(bytes, vNode, stringVars)
                                     }
                                 }
                             }
-                            if (targetExpr.isNotEmpty() && !prefixVal.isNullOrEmpty()) {
+                            if (targetExpr.isNotEmpty() && !prefixVal.isNullOrEmpty() && prefixVal != "/") {
                                 routerIncludes.add(PyRouterInclude(targetExpr = targetExpr, prefix = prefixVal))
                             }
-                        } else if (clientPrefix in HTTP_CLIENTS && verbPart in HTTP_VERBS) {
+                        } else if (clientPrefix in HTTP_CLIENTS && verbPart in HTTP_VERBS &&
+                            !(clientPrefix in AMBIGUOUS_HTTP_CLIENTS && importsOnlyNonHttpClient)
+                        ) {
                             var url: String? = null
                             for (j in 0 until argsNode.namedChildCount) {
                                 val arg = argsNode.getNamedChild(j)

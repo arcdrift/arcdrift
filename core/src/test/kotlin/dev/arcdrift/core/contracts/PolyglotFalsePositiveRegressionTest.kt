@@ -415,7 +415,10 @@ class PolyglotFalsePositiveRegressionTest {
             contracts = listOf(
                 ContractEndpoint("REST", "GET", "/res/v1/web/search", "CONSUMER", targetHost = "api.search.brave.com"),
                 ContractEndpoint("REST", "POST", "{TAVILY_API_BASE_URL}/search", "CONSUMER"),
-                ContractEndpoint("REST", "GET", "{self.api_url}/v1/health", "CONSUMER")
+                ContractEndpoint("REST", "GET", "{self.api_url}/v1/health", "CONSUMER"),
+                ContractEndpoint("REST", "GET", "{}/render", "CONSUMER"),
+                ContractEndpoint("REST", "POST", "%s://%s:%s/query/service", "CONSUMER"),
+                ContractEndpoint("REST", "GET", "%s/public/api/schema", "CONSUMER")
             )
         )
         val tsConsumer = ArcNode(
@@ -567,5 +570,156 @@ class PolyglotFalsePositiveRegressionTest {
         )
         assertEquals(listOf("/\${unknownSingle}"), result.violations.map { it.pathOrTopic })
         assertTrue(result.linkedEdges.isNotEmpty())
+    }
+
+    @Test
+    fun `PythonAstParser extracts Flask-RESTX Namespace Resource classes and Flask Blueprint routes`() {
+        val pySource = """
+            from flask import Blueprint
+            from flask_restx import Namespace, Resource
+
+            console_ns = Namespace("console", path="/console/api")
+            health_bp = Blueprint("health", __name__, url_prefix="/ops")
+
+            @console_ns.route("/features/<uuid:tenant_id>")
+            class FeatureApi(Resource):
+                def get(self, tenant_id):
+                    return {}
+
+                def post(self, tenant_id):
+                    return {}
+
+            @health_bp.route("/ping", methods=["GET", "POST"])
+            def ping():
+                return "pong"
+        """.trimIndent()
+
+        val parsed = PythonAstParser.parsePythonFile(pySource)
+        val keys = parsed.contracts.map { "${it.methodOrAction} ${it.pathOrTopic}" }.toSet()
+        assertEquals(
+            setOf(
+                "GET /console/api/features/<uuid:tenant_id>",
+                "POST /console/api/features/<uuid:tenant_id>",
+                "GET /ops/ping",
+                "POST /ops/ping"
+            ),
+            keys
+        )
+    }
+
+    @Test
+    fun `Flask register_blueprint and add_namespace mount prefixes cross-file uniformly with FastAPI include_router`() {
+        val tempDir = Files.createTempDirectory("arcdrift-flask-mounts").toFile()
+        try {
+            File(tempDir, "api/users.py").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    from flask import Blueprint
+                    users_bp = Blueprint("users", __name__)
+
+                    @users_bp.route("/profile", methods=["GET"])
+                    def profile():
+                        return {}
+                    """.trimIndent()
+                )
+            }
+            File(tempDir, "api/billing.py").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    from flask_restx import Namespace, Resource
+                    billing_ns = Namespace("billing")
+
+                    @billing_ns.route("/invoices")
+                    class InvoicesApi(Resource):
+                        def get(self):
+                            return []
+                    """.trimIndent()
+                )
+            }
+            File(tempDir, "api/app.py").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    from flask import Flask
+                    from flask_restx import Api
+                    from api import users, billing
+
+                    app = Flask(__name__)
+                    api = Api(app)
+                    app.register_blueprint(users.users_bp, url_prefix="/api/v1/users")
+                    api.add_namespace(billing.billing_ns, path="/api/v1/billing")
+                    """.trimIndent()
+                )
+            }
+
+            val graph = PolyglotRepoScanner.scanRepository(tempDir)
+            val usersNode = requireNotNull(graph.nodeMap()["py.api.users"])
+            assertEquals("/api/v1/users/profile", usersNode.contracts.single().pathOrTopic)
+
+            val billingNode = requireNotNull(graph.nodeMap()["py.api.billing"])
+            assertEquals("/api/v1/billing/invoices", billingNode.contracts.single().pathOrTopic)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `sameNamedSchema does not match wildcard dict or map types as route mismatch candidates`() {
+        val producer = ArcNode(
+            id = "py.backend.assistant",
+            label = "api.py",
+            c4Level = C4Level.L3_COMPONENT,
+            kind = NodeKind.REST_CONTROLLER,
+            contracts = listOf(
+                ContractEndpoint(
+                    protocol = "REST",
+                    methodOrAction = "GET",
+                    pathOrTopic = "/ajax-api/3.0/mlflow/assistant/providers/{provider}/health",
+                    role = "PRODUCER",
+                    responseDto = "dict[str, str]"
+                )
+            )
+        )
+        val consumer = ArcNode(
+            id = "ts.web.switcher",
+            label = "DevUserSwitcher.tsx",
+            c4Level = C4Level.L3_COMPONENT,
+            kind = NodeKind.TS_CLIENT,
+            contracts = listOf(
+                ContractEndpoint(
+                    protocol = "REST",
+                    methodOrAction = "GET",
+                    pathOrTopic = "ajax-api/2.0/mlflow/users/current",
+                    role = "CONSUMER",
+                    responseDto = "UserInfoResponse"
+                )
+            )
+        )
+
+        val result = PolyglotContractBridge.linkAndVerify(
+            ArcGraph(projectName = "test", nodes = listOf(producer, consumer), edges = emptyList())
+        )
+        assertEquals(1, result.violations.size)
+        assertEquals(null, result.violations.single().producerNodeId)
+    }
+
+    @Test
+    fun `import gating suppresses MSW http mocks in TS and non-HTTP client or session calls in Python`() {
+        val tsMsw = """
+            import { http, HttpResponse } from 'msw';
+            export const handlers = [
+                http.post('/api/v1/automations/filter', () => HttpResponse.json([]))
+            ];
+        """.trimIndent()
+        assertTrue(TypeScriptAstParser.parseTypeScriptFile(tsMsw).contracts.isEmpty())
+
+        val pyRedis = """
+            import redis
+            def get_cached(client, session):
+                return client.get("/api/cache/key"), session.get("/api/session/key")
+        """.trimIndent()
+        assertTrue(PythonAstParser.parsePythonFile(pyRedis).contracts.isEmpty())
     }
 }

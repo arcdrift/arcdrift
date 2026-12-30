@@ -53,7 +53,7 @@ class ArcRootCommand(
     override fun help(context: Context): String = "ArcDrift — The AI Architecture Control Plane, Spec-and-Verify Engine & MCP Server."
 
     init {
-        versionOption(versionString ?: ArcRootCommand::class.java.`package`?.implementationVersion ?: "0.1.4")
+        versionOption(versionString ?: ArcRootCommand::class.java.`package`?.implementationVersion ?: "0.1.5")
     }
 
     override fun run() = Unit

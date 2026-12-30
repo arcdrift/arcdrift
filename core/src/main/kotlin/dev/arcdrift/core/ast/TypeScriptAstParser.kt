@@ -175,6 +175,8 @@ object TypeScriptAstParser {
             }
         }
 
+        val importsMsw = importPaths.any { it == "msw" || it.startsWith("msw/") }
+
         // Pass 2: Walk Tree-sitter CST/AST for `call_expression` (`fetch` / `axios` / `useApiQuery` / SDK methods)
         walkTree(root) { node ->
             if (node.type == "call_expression") {
@@ -202,11 +204,12 @@ object TypeScriptAstParser {
                     }
                     val isFetch = fnText == "fetch"
                     val methodPart = rawMethodName.lowercase()
-                    val isClientCall = fnText == "axios" ||
+                    val isMswMockCall = importsMsw && receiverPart == "http"
+                    val isClientCall = !isMswMockCall && (fnText == "axios" ||
                         (methodPart in HTTP_VERBS &&
                             (receiverPart in HTTP_CLIENT_RECEIVERS ||
                                 receiverPart.endsWith("client)") ||
-                                receiverPart.endsWith("Client")))
+                                receiverPart.endsWith("Client"))))
                     val isReactQueryHook = fnText in setOf("useApiQuery", "useApiMutation", "useQueryApi") ||
                         fnText.endsWith("ApiQuery") ||
                         fnText.endsWith("ApiMutation")
