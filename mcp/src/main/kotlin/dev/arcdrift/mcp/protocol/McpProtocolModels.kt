@@ -44,7 +44,7 @@ data class JsonRpcResponse(
 @Serializable
 data class McpServerInfo(
     val name: String = "arcdrift-mcp",
-    val version: String = "0.1.3"
+    val version: String = "0.1.4"
 )
 
 @Serializable

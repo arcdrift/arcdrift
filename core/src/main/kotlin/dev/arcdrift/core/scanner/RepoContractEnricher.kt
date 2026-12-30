@@ -112,7 +112,7 @@ internal object RepoContractEnricher {
         ambiguousPyModelNames: Set<String> = emptySet(),
         pyExtraAllowedModels: Set<String> = emptySet()
     ) {
-        val pyGlobalApiPrefix = pyApiPrefixes["API_V1_STR"] ?: pyApiPrefixes.values.firstOrNull()
+        val pyGlobalApiPrefix = pyApiPrefixes["API_V1_STR"]
 
         for ((id, node) in nodesById.entries.toList()) {
             if (node.kind == NodeKind.TS_CLIENT) {

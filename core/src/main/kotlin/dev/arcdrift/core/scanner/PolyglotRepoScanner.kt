@@ -29,7 +29,8 @@ object PolyglotRepoScanner {
     private val IGNORED_DIRS = setOf(
         ".git", ".gradle", ".gradle-user-home", ".idea", ".arcdrift", ".arcdrift-registry",
         "build", "dist", "node_modules", "target", "out", "__pycache__",
-        "tests", "test", "e2e", "cypress", "playwright", "mocks", "__mocks__"
+        "tests", "test", "e2e", "cypress", "playwright", "mocks", "__mocks__",
+        "stress-test", "stress-tests", "load-test", "load-tests", "__stories__"
     )
 
     private sealed class ParsedSourceFile(val relPath: String, val file: File, val lineCount: Int) {
@@ -405,10 +406,16 @@ object PolyglotRepoScanner {
                 .removeSuffix(".app")
                 .trim('.')
             if (candidateMod.isEmpty()) continue
+            val parentMod = if ('.' in candidateMod) candidateMod.substringBeforeLast('.') else ""
             val matchedNodeId = pyNodeIds.firstOrNull { id ->
                 val modId = id.removePrefix("py.").removeSuffix(".__init__")
                 modId == candidateMod || modId.endsWith(".$candidateMod")
-            }
+            } ?: if (parentMod.isNotEmpty()) {
+                pyNodeIds.firstOrNull { id ->
+                    val modId = id.removePrefix("py.").removeSuffix(".__init__")
+                    modId == parentMod || modId.endsWith(".$parentMod")
+                }
+            } else null
             if (matchedNodeId != null) {
                 resolved[matchedNodeId] = inc.prefix
             }
@@ -572,7 +579,7 @@ object PolyglotRepoScanner {
         ignoreConfig: ArcDriftIgnore = ArcDriftIgnore.EMPTY
     ): List<File> {
         val allowedExts = setOf("kt", "java", "ts", "tsx", "py")
-        val ignoredSuffixes = setOf(".spec.ts", ".test.ts", ".spec.tsx", ".test.tsx", "_test.py")
+        val ignoredSuffixes = setOf(".spec.ts", ".test.ts", ".spec.tsx", ".test.tsx", ".stories.ts", ".stories.tsx", "_test.py")
         val visitedDirs = HashSet<String>()
         return rootDir.walkTopDown()
             .onEnter { dir ->

@@ -55,6 +55,7 @@ object PythonAstParser {
         val extraAllowedModels = linkedSetOf<String>()
         val modelParents = linkedMapOf<String, MutableList<String>>()
         val stringVars = linkedMapOf<String, String>()
+        val routerVars = mutableSetOf<String>()
         val routerPrefixes = linkedMapOf<String, String>()
         val apiPrefixConstants = linkedMapOf<String, String>()
         val contracts = mutableListOf<ContractEndpoint>()
@@ -169,6 +170,7 @@ object PythonAstParser {
                             if (!fnNode.isNull && !argsNode.isNull) {
                                 val fnText = TypeScriptAstParser.sliceText(bytes, fnNode).trim()
                                 if (fnText.endsWith("APIRouter") || fnText.endsWith("FastAPI")) {
+                                    routerVars.add(varName)
                                     for (j in 0 until argsNode.namedChildCount) {
                                         val arg = argsNode.getNamedChild(j)
                                         if (arg.type == "keyword_argument") {
@@ -231,6 +233,7 @@ object PythonAstParser {
                             if (!fnNode.isNull && !argsNode.isNull) {
                                 val (routerPrefix, verbPart) = extractPyAttributeReceiverAndName(bytes, fnNode)
                                 val isKnownRouter = routerPrefix in FASTAPI_ROUTERS ||
+                                    routerPrefix in routerVars ||
                                     routerPrefix in routerPrefixes ||
                                     routerPrefix.endsWith("router", ignoreCase = true) ||
                                     routerPrefix.endsWith("_app", ignoreCase = true)

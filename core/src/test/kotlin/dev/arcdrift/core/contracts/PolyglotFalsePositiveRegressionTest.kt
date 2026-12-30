@@ -454,4 +454,118 @@ class PolyglotFalsePositiveRegressionTest {
         val analyticsViolation = result.violations.single { it.pathOrTopic.endsWith("/analytics/users") }
         assertEquals(null, analyticsViolation.producerNodeId)
     }
+
+    @Test
+    fun `arbitrary APIRouter variable names work without polluting unrelated prefixes and stories and stress-tests are skipped`() {
+        val tempDir = Files.createTempDirectory("arcdrift-prefect-khoj-dify").toFile()
+        try {
+            File(tempDir, "backend/microvm.py").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    HOOK_PATH_PREFIX = "/aws/lambda-microvms/runtime/v1/"
+                    """.trimIndent()
+                )
+            }
+            File(tempDir, "backend/routers/api_agents.py").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    from fastapi import APIRouter
+
+                    api_agents = APIRouter()
+
+                    @api_agents.get("")
+                    async def list_agents():
+                        return []
+
+                    @api_agents.get("/{slug}")
+                    async def get_agent(slug: str):
+                        return {}
+                    """.trimIndent()
+                )
+            }
+            File(tempDir, "backend/main.py").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    from fastapi import FastAPI
+                    from backend.routers import api_agents
+
+                    app = FastAPI()
+                    app.include_router(api_agents.api_agents, prefix="/api/agents")
+                    """.trimIndent()
+                )
+            }
+            File(tempDir, "web/agents.ts").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    export async function getAgent(slug: string) {
+                        return fetch(`/api/agents/${'$'}{slug}`);
+                    }
+                    """.trimIndent()
+                )
+            }
+            File(tempDir, "web/agents.stories.tsx").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    export const mock = () => http.post('/nonexistent/story/mock', () => null);
+                    """.trimIndent()
+                )
+            }
+            File(tempDir, "scripts/stress-test/setup.py").apply {
+                parentFile.mkdirs()
+                writeText(
+                    """
+                    import requests
+                    requests.post('/nonexistent/stress/endpoint')
+                    """.trimIndent()
+                )
+            }
+
+            val graph = PolyglotRepoScanner.scanRepository(tempDir)
+            val result = PolyglotContractBridge.linkAndVerify(graph)
+            assertTrue(result.violations.isEmpty(), "Expected no violations, got: ${result.violations}")
+
+            val agentsRouter = requireNotNull(graph.nodeMap()["py.backend.routers.api_agents"])
+            assertTrue(agentsRouter.contracts.any { it.pathOrTopic == "/api/agents/{slug}" })
+            assertTrue(agentsRouter.contracts.none { it.pathOrTopic.contains("lambda-microvms") })
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `linkAndVerify matches literal and parameterized REST segments bidirectionally without matching single-segment wildcards`() {
+        val producer = ArcNode(
+            id = "py.backend.api",
+            label = "api.py",
+            c4Level = C4Level.L3_COMPONENT,
+            kind = NodeKind.REST_CONTROLLER,
+            contracts = listOf(
+                ContractEndpoint("REST", "GET", "/api/content/{content_source}", "PRODUCER"),
+                ContractEndpoint("REST", "POST", "/api/model/chat", "PRODUCER"),
+                ContractEndpoint("REST", "POST", "/api/model/voice", "PRODUCER"),
+                ContractEndpoint("REST", "GET", "/health", "PRODUCER")
+            )
+        )
+        val consumer = ArcNode(
+            id = "ts.web.client",
+            label = "client.ts",
+            c4Level = C4Level.L3_COMPONENT,
+            kind = NodeKind.TS_CLIENT,
+            contracts = listOf(
+                ContractEndpoint("REST", "GET", "/api/content/computer", "CONSUMER"),
+                ContractEndpoint("REST", "POST", "/api/model/\${modelType}?id=", "CONSUMER"),
+                ContractEndpoint("REST", "GET", "/\${unknownSingle}", "CONSUMER")
+            )
+        )
+        val result = PolyglotContractBridge.linkAndVerify(
+            ArcGraph(projectName = "test", nodes = listOf(producer, consumer), edges = emptyList())
+        )
+        assertEquals(listOf("/\${unknownSingle}"), result.violations.map { it.pathOrTopic })
+        assertTrue(result.linkedEdges.isNotEmpty())
+    }
 }

@@ -215,6 +215,9 @@ object PolyglotContractBridge {
         val producersByProtoAndPath = indexedProducersByProto.mapValues { (_, list) ->
             list.groupBy { it.normPath }
         }
+        val producersByProtoAndSegCount = indexedProducersByProto.mapValues { (_, list) ->
+            list.groupBy { it.segments.size }
+        }
         val edgeIndexByKey = linkedMapOf<String, Int>()
 
         val hasCustomManagementProducer = indexedProducers.any {
@@ -228,11 +231,40 @@ object PolyglotContractBridge {
             ) {
                 continue
             }
-            val matchingProducers = producersByProtoAndPath[consumerContract.protocol.lowercase()]
+            val protoKey = consumerContract.protocol.lowercase()
+            var matchingProducers = producersByProtoAndPath[protoKey]
                 ?.get(normConsumerPath)
                 .orEmpty()
                 .filter { methodsCompatible(it.contract.methodOrAction, consumerContract.methodOrAction) }
                 .map { it.node to it.contract }
+
+            if (matchingProducers.isEmpty() && consumerContract.protocol.equals("REST", ignoreCase = true)) {
+                val consSegs = normConsumerPath.trim('/').split('/').filter { it.isNotEmpty() }
+                if (consSegs.size >= 2) {
+                    val minExact = if (consSegs.size == 2) 1 else consSegs.size - 1
+                    val patternCandidates = producersByProtoAndSegCount[protoKey]
+                        ?.get(consSegs.size)
+                        .orEmpty()
+                        .filter { entry ->
+                            methodsCompatible(entry.contract.methodOrAction, consumerContract.methodOrAction) &&
+                                entry.segments.indices.all { i ->
+                                    consSegs[i] == entry.segments[i] ||
+                                        entry.segments[i] == "{param}" ||
+                                        consSegs[i] == "{param}"
+                                } &&
+                                entry.segments.indices.count { i ->
+                                    consSegs[i] == entry.segments[i] && consSegs[i] != "{param}"
+                                } >= minExact
+                        }
+                    val prodParamMatches = patternCandidates.filter { entry ->
+                        entry.segments.indices.any { i -> entry.segments[i] == "{param}" && consSegs[i] != "{param}" }
+                    }
+                    val chosen = prodParamMatches.ifEmpty { patternCandidates }
+                    if (chosen.isNotEmpty()) {
+                        matchingProducers = chosen.map { it.node to it.contract }
+                    }
+                }
+            }
 
             if (matchingProducers.isEmpty()) {
                 if (isUnresolvableExternalOrDynamicConsumer(consumerNode, consumerContract)) {
